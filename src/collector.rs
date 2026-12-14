@@ -94,8 +94,8 @@ impl CollectorState {
         let users_text = build_users_info(&users);
 
         let prev_diskstats = read_proc_diskstats();
-        let prev_net_recv: u64 = networks.iter().map(|(_, d)| d.total_received()).sum();
-        let prev_net_sent: u64 = networks.iter().map(|(_, d)| d.total_transmitted()).sum();
+        let prev_net_recv: u64 = networks.values().map(|d| d.total_received()).sum();
+        let prev_net_sent: u64 = networks.values().map(|d| d.total_transmitted()).sum();
         let now = Instant::now();
 
         Self {
@@ -142,8 +142,8 @@ impl CollectorState {
 
     fn reset_rate_baselines(&mut self) {
         self.networks.refresh(true);
-        self.prev_net_recv = self.networks.iter().map(|(_, d)| d.total_received()).sum();
-        self.prev_net_sent = self.networks.iter().map(|(_, d)| d.total_transmitted()).sum();
+        self.prev_net_recv = self.networks.values().map(|d| d.total_received()).sum();
+        self.prev_net_sent = self.networks.values().map(|d| d.total_transmitted()).sum();
         self.prev_diskstats = read_proc_diskstats();
         self.gpu_runtime.seed_rc6_baselines();
         self.last_sample_time = Instant::now();
@@ -253,11 +253,11 @@ impl CollectorState {
         self.prev_diskstats = curr_diskstats;
 
         // Network live throughput (MB/s)
-        let curr_net_recv: u64 = self.networks.iter().map(|(_, d)| d.total_received()).sum();
+        let curr_net_recv: u64 = self.networks.values().map(|d| d.total_received()).sum();
         let curr_net_sent: u64 = self
             .networks
-            .iter()
-            .map(|(_, d)| d.total_transmitted())
+            .values()
+            .map(|d| d.total_transmitted())
             .sum();
         let net_down_mbs =
             (curr_net_recv.saturating_sub(self.prev_net_recv) as f32 / (1024.0 * 1024.0)) / dt;

@@ -1,6 +1,10 @@
 # Rust System Task Manager & Hardware Monitor (Linux)
 
-A lightweight, Linux-native desktop **Task Manager & Hardware Monitor** written in **Rust** using [`eframe` / `egui`](https://github.com/emilk/egui) and [`sysinfo`](https://github.com/GuillaumeGomez/sysinfo).
+[![CI](https://github.com/mahdi-hajizadh/task-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/mahdi-hajizadh/task-manager/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](#requirements-linux)
+
+A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monitor** written in **Rust** using [`eframe` / `egui`](https://github.com/emilk/egui) and [`sysinfo`](https://github.com/GuillaumeGomez/sysinfo).
 
 ---
 
@@ -103,3 +107,13 @@ cargo run --release
 Linux exposes fan control capabilities based on what your motherboard or laptop Embedded Controller (EC) / BIOS provides:
 - **Motherboards / laptops with writable `hwmon` `pwm<N>` files:** Full manual **0–100%** PWM slider control is enabled automatically.
 - **Laptops with firmware-managed curves (e.g. ASUS Vivobook via `asus-nb-wmi`):** The slider snaps to the hardware-supported speed levels (`Quiet`, `Balanced`, `Performance`, `Full Speed 100%`) and updates both `pwm1_enable` and `platform-profile` atomically.
+
+---
+
+## Contributing
+
+Contributions, bug reports, and hardware compatibility feedback are very welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for setup and PR guidelines.
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
