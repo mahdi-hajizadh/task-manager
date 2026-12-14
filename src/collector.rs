@@ -12,8 +12,9 @@ use sysinfo::{Components, Disks, Networks, Pid, ProcessesToUpdate, Signal, Syste
 use crate::hardware::{
     attach_drive_temps, collect_gpu_metrics, collect_sensors_and_fans, compute_disk_io,
     discover_gpus, get_battery_health, get_cpu_model, get_ram_details, get_storage_details,
-    read_cpu_frequencies_mhz, read_proc_diskstats, run_program, summarize_category_temp,
-    DiskStatsSnapshot, GpuDiscovery,
+    read_cpu_frequencies_mhz, read_proc_diskstats, read_thermal_profiles, run_program,
+    set_fan_manual_pct, set_fan_mode, set_fan_profile_and_mode, set_thermal_profile,
+    summarize_category_temp, DiskStatsSnapshot, GpuDiscovery, GpuRuntimeState,
 };
 use crate::models::{
     format_size, format_speed_mbs, BatteryHealth, CollectorCommand, GpuMetrics, HardwareTexts,
@@ -51,6 +52,7 @@ struct CollectorState {
     os_text: String,
     cpu_model: String,
     gpu_discovery: GpuDiscovery,
+    gpu_runtime: GpuRuntimeState,
     ram_modules: Vec<RamModule>,
     storage_drives: Vec<StorageDrive>,
     battery: BatteryHealth,
@@ -85,6 +87,7 @@ impl CollectorState {
         let os_text = build_os_info();
         let cpu_model = get_cpu_model(&sys);
         let gpu_discovery = discover_gpus();
+        let gpu_runtime = GpuRuntimeState::new();
         let ram_modules = get_ram_details();
         let storage_drives = get_storage_details();
         let battery = get_battery_health();
@@ -104,6 +107,7 @@ impl CollectorState {
             os_text,
             cpu_model,
             gpu_discovery,
+            gpu_runtime,
             ram_modules,
             storage_drives,
             battery,
@@ -141,6 +145,7 @@ impl CollectorState {
         self.prev_net_recv = self.networks.iter().map(|(_, d)| d.total_received()).sum();
         self.prev_net_sent = self.networks.iter().map(|(_, d)| d.total_transmitted()).sum();
         self.prev_diskstats = read_proc_diskstats();
+        self.gpu_runtime.seed_rc6_baselines();
         self.last_sample_time = Instant::now();
     }
 
@@ -183,11 +188,12 @@ impl CollectorState {
         let swap_total_bytes = self.sys.total_swap();
         let swap_used_bytes = self.sys.used_swap();
 
-        // GPU live metrics
-        let gpus = collect_gpu_metrics(&self.gpu_discovery);
+        // All GPUs live metrics (NVIDIA + Intel/AMD DRM)
+        let gpus = collect_gpu_metrics(&self.gpu_discovery, &mut self.gpu_runtime, dt);
 
-        // Temperature sensors & fan speeds
+        // Temperature sensors, fan speeds & thermal profiles
         let (sensors, fans) = collect_sensors_and_fans(&self.components, &gpus);
+        let thermal_profiles = read_thermal_profiles();
         let cpu_temp_c = summarize_category_temp(&sensors, SensorCategory::Cpu);
         let storage_temp_c = summarize_category_temp(&sensors, SensorCategory::Storage);
 
@@ -232,7 +238,7 @@ impl CollectorState {
             });
         }
 
-        // System-wide Disk I/O & Busy % from /proc/diskstats (fallback to process sum if empty)
+        // System-wide Disk I/O & Busy % from /proc/diskstats
         let curr_diskstats = read_proc_diskstats();
         let (disk_read_mbs, disk_write_mbs, disk_busy_pct) =
             if !curr_diskstats.devices.is_empty() && !self.prev_diskstats.devices.is_empty() {
@@ -260,24 +266,13 @@ impl CollectorState {
         self.prev_net_recv = curr_net_recv;
         self.prev_net_sent = curr_net_sent;
 
-        // Root disk usage %
         let root_disk_pct = root_disk_usage_percent(&self.disks);
-
-        // Primary GPU metrics for history
-        let primary_gpu_pct = gpus.first().and_then(|g| g.usage_pct);
-        let primary_gpu_temp = gpus
-            .first()
-            .and_then(|g| g.temp_c)
-            .or_else(|| summarize_category_temp(&sensors, SensorCategory::Gpu));
-        let primary_gpu_vram_pct = gpus.first().and_then(|g| g.vram_pct());
 
         if push_history {
             self.history.push_sample(
                 cpu_usage_pct,
                 cpu_temp_c,
-                primary_gpu_pct,
-                primary_gpu_temp,
-                primary_gpu_vram_pct,
+                &gpus,
                 ram_pct,
                 disk_busy_pct,
                 disk_read_mbs,
@@ -336,6 +331,7 @@ impl CollectorState {
             battery: self.battery.clone(),
             sensors,
             fans,
+            thermal_profiles,
             processes,
             history: self.history.clone(),
             hardware_texts,
@@ -398,6 +394,67 @@ impl CollectorState {
                 self.force_refresh_once = true;
                 false
             }
+            CollectorCommand::SetFanMode {
+                hwmon_path,
+                pwm_index,
+                mode,
+            } => {
+                let msg = match set_fan_mode(&hwmon_path, pwm_index, mode) {
+                    Ok(ok) => ok,
+                    Err(err) => err,
+                };
+                self.set_action_msg(msg);
+                self.reset_rate_baselines();
+                self.force_refresh_once = true;
+                false
+            }
+            CollectorCommand::SetFanProfileAndMode {
+                hwmon_path,
+                pwm_index,
+                mode,
+                profile_path,
+                profile,
+            } => {
+                let msg = match set_fan_profile_and_mode(
+                    &hwmon_path,
+                    pwm_index,
+                    mode,
+                    profile_path.as_deref(),
+                    profile.as_deref(),
+                ) {
+                    Ok(ok) => ok,
+                    Err(err) => err,
+                };
+                self.set_action_msg(msg);
+                self.reset_rate_baselines();
+                self.force_refresh_once = true;
+                false
+            }
+            CollectorCommand::SetFanManualPct {
+                hwmon_path,
+                pwm_index,
+                pwm_max,
+                pct,
+            } => {
+                let msg = match set_fan_manual_pct(&hwmon_path, pwm_index, pwm_max, pct) {
+                    Ok(ok) => ok,
+                    Err(err) => err,
+                };
+                self.set_action_msg(msg);
+                self.reset_rate_baselines();
+                self.force_refresh_once = true;
+                false
+            }
+            CollectorCommand::SetThermalProfile { path, profile } => {
+                let msg = match set_thermal_profile(&path, &profile) {
+                    Ok(ok) => ok,
+                    Err(err) => err,
+                };
+                self.set_action_msg(msg);
+                self.reset_rate_baselines();
+                self.force_refresh_once = true;
+                false
+            }
             CollectorCommand::SetInterval(dur) => {
                 self.interval = dur;
                 false
@@ -421,7 +478,7 @@ fn collector_loop(
 ) {
     let mut state = CollectorState::new();
 
-    // Brief warm-up sleep so initial CPU% delta is realistic.
+    // Brief warm-up sleep so initial CPU% and Intel RC6 GPU% deltas are realistic.
     thread::sleep(Duration::from_millis(250));
 
     loop {
@@ -434,7 +491,6 @@ fn collector_loop(
             }
             ctx.request_repaint();
         } else if state.action_msg.is_some() && state.active_action_msg().is_none() {
-            // Clear expired action banner even while paused.
             if let Ok(mut guard) = snapshot_lock.lock() {
                 let mut updated = (**guard).clone();
                 updated.last_action_msg = None;
@@ -618,7 +674,10 @@ fn build_ram_info(sys: &System, modules: &[RamModule]) -> String {
 }
 
 fn build_gpu_info(gpus: &[GpuMetrics]) -> String {
-    let mut lines = vec!["=== GPU DETAILS ===".to_string(), String::new()];
+    let mut lines = vec![
+        format!("=== GPU DETAILS ({} detected) ===", gpus.len()),
+        String::new(),
+    ];
 
     for (idx, gpu) in gpus.iter().enumerate() {
         lines.push(format!("[GPU {} — {}]", idx + 1, gpu.vendor));
@@ -635,18 +694,19 @@ fn build_gpu_info(gpus: &[GpuMetrics]) -> String {
                 .map(|t| format!("{t:.1} °C"))
                 .unwrap_or_else(|| "N/A".to_string())
         ));
-        lines.push(format!(
-            "Core Clock        : {}",
-            gpu.clock_mhz
-                .map(|c| format!("{c} MHz"))
-                .unwrap_or_else(|| "N/A".to_string())
-        ));
+        let clock_str = match (gpu.clock_mhz, gpu.max_clock_mhz) {
+            (Some(c), Some(m)) => format!("{c} MHz (Max {m} MHz)"),
+            (Some(c), None) => format!("{c} MHz"),
+            (None, Some(m)) => format!("N/A (Max {m} MHz)"),
+            (None, None) => "N/A".to_string(),
+        };
+        lines.push(format!("Core Clock        : {clock_str}"));
         let vram_str = match (gpu.vram_used_mb, gpu.vram_total_mb) {
             (Some(u), Some(t)) => {
                 format!("{u} MB / {t} MB ({:.1}%)", u as f64 / t.max(1) as f64 * 100.0)
             }
             (None, Some(t)) => format!("{t} MB total"),
-            _ => "N/A".to_string(),
+            _ => "Shared System RAM / N/A".to_string(),
         };
         lines.push(format!("VRAM              : {vram_str}"));
         lines.push(format!(

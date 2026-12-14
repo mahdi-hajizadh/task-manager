@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -9,6 +10,7 @@ use sysinfo::{Components, System};
 
 use crate::models::{
     BatteryHealth, FanReading, GpuMetrics, RamModule, SensorCategory, SensorReading, StorageDrive,
+    ThermalProfile,
 };
 
 // ---------------------------------------------------------------------------
@@ -177,6 +179,50 @@ pub struct GpuDiscovery {
     pub ordered_names: Vec<String>,
 }
 
+/// Tracks previous DRM RC6 residency counters for live Intel iGPU utilization %.
+#[derive(Clone, Debug, Default)]
+pub struct GpuRuntimeState {
+    pub prev_rc6_ms: HashMap<String, u64>,
+}
+
+impl GpuRuntimeState {
+    pub fn new() -> Self {
+        let mut state = Self::default();
+        state.seed_rc6_baselines();
+        state
+    }
+
+    pub fn seed_rc6_baselines(&mut self) {
+        let drm_root = Path::new("/sys/class/drm");
+        let Ok(entries) = fs::read_dir(drm_root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(suffix) = name.strip_prefix("card") else {
+                continue;
+            };
+            if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if let Some(rc6) = read_intel_rc6_ms(&entry.path()) {
+                self.prev_rc6_ms.insert(name, rc6);
+            }
+        }
+    }
+}
+
+fn read_intel_rc6_ms(card_path: &Path) -> Option<u64> {
+    read_sysfs_u64(&card_path.join("gt/gt0"), "rc6_residency_ms")
+        .or_else(|| read_sysfs_u64(&card_path.join("power"), "rc6_residency_ms"))
+}
+
+pub fn compute_rc6_usage_pct(prev_rc6_ms: u64, curr_rc6_ms: u64, dt_secs: f32) -> f32 {
+    let dt_ms = (dt_secs * 1000.0).max(1.0);
+    let idle_ms = curr_rc6_ms.saturating_sub(prev_rc6_ms) as f32;
+    ((1.0 - (idle_ms / dt_ms)) * 100.0).clamp(0.0, 100.0)
+}
+
 pub fn discover_gpus() -> GpuDiscovery {
     let mut pci_names = HashMap::new();
     let mut ordered_names = Vec::new();
@@ -232,7 +278,7 @@ fn query_nvidia_smi() -> Vec<GpuMetrics> {
     let Some(out) = run_program(
         "nvidia-smi",
         &[
-            "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,fan.speed,power.draw,clocks.current.graphics",
+            "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,fan.speed,power.draw,clocks.current.graphics,clocks.max.graphics",
             "--format=csv,noheader,nounits",
         ],
     ) else {
@@ -253,6 +299,7 @@ fn query_nvidia_smi() -> Vec<GpuMetrics> {
                 fan_pct: parts.get(5).and_then(|s| parse_opt_f32(s)),
                 power_w: parts.get(6).and_then(|s| parse_opt_f32(s)),
                 clock_mhz: parts.get(7).and_then(|s| parse_opt_u64(s)),
+                max_clock_mhz: parts.get(8).and_then(|s| parse_opt_u64(s)),
             });
         }
     }
@@ -297,14 +344,19 @@ fn vendor_label_from_id(vendor_hex: &str) -> &'static str {
     }
 }
 
-fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMetrics> {
+fn read_linux_drm_gpus(
+    discovery: &GpuDiscovery,
+    skip_nvidia: bool,
+    runtime: &mut GpuRuntimeState,
+    dt_secs: f32,
+) -> Vec<GpuMetrics> {
     let mut gpus = Vec::new();
     let drm_root = Path::new("/sys/class/drm");
     let Ok(entries) = fs::read_dir(drm_root) else {
         return gpus;
     };
 
-    let mut cards: Vec<(u32, std::path::PathBuf)> = entries
+    let mut cards: Vec<(u32, String, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
@@ -313,12 +365,12 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
                 return None;
             }
             let card_num = suffix.parse::<u32>().ok()?;
-            Some((card_num, e.path()))
+            Some((card_num, name, e.path()))
         })
         .collect();
-    cards.sort_by_key(|(num, _)| *num);
+    cards.sort_by_key(|(num, _, _)| *num);
 
-    for (idx, (_card_num, card_path)) in cards.into_iter().enumerate() {
+    for (idx, (_card_num, card_name, card_path)) in cards.into_iter().enumerate() {
         let dev = card_path.join("device");
         if !dev.exists() {
             continue;
@@ -330,9 +382,18 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
             continue;
         }
 
-        let usage_pct = read_trimmed(&dev.join("gpu_busy_percent"))
+        let mut usage_pct = read_trimmed(&dev.join("gpu_busy_percent"))
             .and_then(|s| s.parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 100.0));
+
+        // Intel i915 live utilization via RC6 sleep residency delta (no root needed)
+        if usage_pct.is_none() {
+            if let Some(curr_rc6) = read_intel_rc6_ms(&card_path) {
+                if let Some(prev_rc6) = runtime.prev_rc6_ms.insert(card_name.clone(), curr_rc6) {
+                    usage_pct = Some(compute_rc6_usage_pct(prev_rc6, curr_rc6, dt_secs));
+                }
+            }
+        }
 
         let vram_used_mb = read_sysfs_u64(&dev, "mem_info_vram_used").map(|b| b / (1024 * 1024));
         let vram_total_mb =
@@ -342,6 +403,7 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
         let mut fan_pct = None;
         let mut power_w = None;
         let mut clock_mhz = None;
+        let mut max_clock_mhz = None;
 
         if let Ok(hwmons) = fs::read_dir(dev.join("hwmon")) {
             for hm in hwmons.flatten() {
@@ -383,12 +445,20 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
                 clock_mhz = parse_amd_dpm_clock_mhz(&dpm);
             }
         }
-        // Intel i915 / xe frequency paths
+
+        // Intel i915 / xe frequency paths (prefer actual running clock `gt_act_freq_mhz`)
         if clock_mhz.is_none() {
-            clock_mhz = read_sysfs_u64(&card_path, "gt_cur_freq_mhz")
-                .or_else(|| read_sysfs_u64(&card_path, "gt_act_freq_mhz"))
+            clock_mhz = read_sysfs_u64(&card_path, "gt_act_freq_mhz")
+                .or_else(|| read_sysfs_u64(&card_path, "gt_cur_freq_mhz"))
+                .or_else(|| read_sysfs_u64(&card_path.join("gt/gt0"), "rps_act_freq_mhz"))
                 .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "act_freq"))
                 .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "cur_freq"));
+        }
+        if max_clock_mhz.is_none() {
+            max_clock_mhz = read_sysfs_u64(&card_path, "gt_RP0_freq_mhz")
+                .or_else(|| read_sysfs_u64(&card_path, "gt_max_freq_mhz"))
+                .or_else(|| read_sysfs_u64(&card_path.join("gt/gt0"), "rps_RP0_freq_mhz"))
+                .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "max_freq"));
         }
 
         let name = read_pci_slot_from_uevent(&dev)
@@ -396,7 +466,6 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
             .or_else(|| discovery.ordered_names.get(idx).cloned())
             .unwrap_or_else(|| format!("{vendor} GPU {}", idx + 1));
 
-        // Include card if we have any live telemetry OR a known GPU vendor
         if usage_pct.is_some()
             || temp_c.is_some()
             || vram_total_mb.is_some()
@@ -413,6 +482,7 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
                 fan_pct,
                 power_w,
                 clock_mhz,
+                max_clock_mhz,
             });
         }
     }
@@ -420,11 +490,15 @@ fn read_linux_drm_gpus(discovery: &GpuDiscovery, skip_nvidia: bool) -> Vec<GpuMe
     gpus
 }
 
-pub fn collect_gpu_metrics(discovery: &GpuDiscovery) -> Vec<GpuMetrics> {
+pub fn collect_gpu_metrics(
+    discovery: &GpuDiscovery,
+    runtime: &mut GpuRuntimeState,
+    dt_secs: f32,
+) -> Vec<GpuMetrics> {
     let mut gpus = query_nvidia_smi();
     let has_nvidia = !gpus.is_empty();
 
-    let drm_gpus = read_linux_drm_gpus(discovery, has_nvidia);
+    let drm_gpus = read_linux_drm_gpus(discovery, has_nvidia, runtime, dt_secs);
     gpus.extend(drm_gpus);
 
     if !gpus.is_empty() {
@@ -451,7 +525,7 @@ pub fn collect_gpu_metrics(discovery: &GpuDiscovery) -> Vec<GpuMetrics> {
 }
 
 // ---------------------------------------------------------------------------
-// Temperature sensors & Fan speeds (direct Linux hwmon + fallbacks)
+// Temperature sensors, Fan speeds & PWM control metadata (direct Linux hwmon)
 // ---------------------------------------------------------------------------
 
 pub fn classify_sensor(chip: &str, label: &str) -> SensorCategory {
@@ -475,7 +549,7 @@ pub fn classify_sensor(chip: &str, label: &str) -> SensorCategory {
         || combined.contains("nouveau")
         || combined.contains("edge")
         || combined.contains("junction")
-        || combined.contains("mem") && combined.contains("amdgpu")
+        || (combined.contains("mem") && combined.contains("amdgpu"))
     {
         SensorCategory::Gpu
     } else if combined.contains("nvme")
@@ -525,13 +599,14 @@ fn read_hwmon_sensors_and_fans() -> (Vec<SensorReading>, Vec<FanReading>) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "hwmon".to_string())
         });
+        let hwmon_path = dir.to_string_lossy().into_owned();
 
         let Ok(files) = fs::read_dir(&dir) else {
             continue;
         };
 
         let mut temp_indices: Vec<u32> = Vec::new();
-        let mut fan_indices: Vec<u32> = Vec::new();
+        let mut fan_channel_indices: BTreeSet<u32> = BTreeSet::new();
 
         for file in files.flatten() {
             let fname = file.file_name().to_string_lossy().to_string();
@@ -544,13 +619,25 @@ fn read_hwmon_sensors_and_fans() -> (Vec<SensorReading>, Vec<FanReading>) {
                 .and_then(|s| s.strip_suffix("_input"))
             {
                 if let Ok(idx) = rest.parse::<u32>() {
-                    fan_indices.push(idx);
+                    fan_channel_indices.insert(idx);
+                }
+            } else if let Some(rest) = fname
+                .strip_prefix("pwm")
+                .and_then(|s| s.strip_suffix("_enable"))
+            {
+                if let Ok(idx) = rest.parse::<u32>() {
+                    fan_channel_indices.insert(idx);
+                }
+            } else if let Some(rest) = fname.strip_prefix("pwm") {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(idx) = rest.parse::<u32>() {
+                        fan_channel_indices.insert(idx);
+                    }
                 }
             }
         }
 
         temp_indices.sort_unstable();
-        fan_indices.sort_unstable();
 
         for idx in temp_indices {
             if let Some(mc) = read_sysfs_i64(&dir, &format!("temp{idx}_input")) {
@@ -577,16 +664,40 @@ fn read_hwmon_sensors_and_fans() -> (Vec<SensorReading>, Vec<FanReading>) {
             }
         }
 
-        for idx in fan_indices {
-            if let Some(rpm) = read_sysfs_u64(&dir, &format!("fan{idx}_input")) {
-                let label = read_trimmed(&dir.join(format!("fan{idx}_label")))
-                    .unwrap_or_else(|| format!("Fan {idx}"));
-                fans.push(FanReading {
-                    chip: chip.clone(),
-                    label,
-                    rpm: rpm.min(u32::MAX as u64) as u32,
-                });
+        for idx in fan_channel_indices {
+            let rpm_opt = read_sysfs_u64(&dir, &format!("fan{idx}_input"));
+            let pwm_file = dir.join(format!("pwm{idx}"));
+            let pwm_enable_file = dir.join(format!("pwm{idx}_enable"));
+
+            let has_manual_pwm = pwm_file.exists();
+            let pwm_enable = read_sysfs_u64(&dir, &format!("pwm{idx}_enable"))
+                .and_then(|v| u8::try_from(v).ok());
+            let pwm_max = read_sysfs_u64(&dir, &format!("pwm{idx}_max"))
+                .filter(|&v| v > 0)
+                .unwrap_or(255)
+                .min(u32::MAX as u64) as u32;
+            let pwm_pct = read_sysfs_u64(&dir, &format!("pwm{idx}"))
+                .map(|raw| ((raw as f32 / pwm_max as f32) * 100.0).clamp(0.0, 100.0));
+
+            let has_control = has_manual_pwm || pwm_enable_file.exists();
+            if rpm_opt.is_none() && !has_control {
+                continue;
             }
+
+            let label = read_trimmed(&dir.join(format!("fan{idx}_label")))
+                .unwrap_or_else(|| format!("Fan {idx}"));
+
+            fans.push(FanReading {
+                chip: chip.clone(),
+                label,
+                rpm: rpm_opt.unwrap_or(0).min(u32::MAX as u64) as u32,
+                hwmon_path: hwmon_path.clone(),
+                pwm_index: if has_control { Some(idx) } else { None },
+                pwm_enable,
+                pwm_pct,
+                has_manual_pwm,
+                pwm_max,
+            });
         }
     }
 
@@ -603,7 +714,6 @@ pub fn collect_sensors_and_fans(
         .map(|s| format!("{}:{}", s.chip.to_ascii_lowercase(), s.label.to_ascii_lowercase()))
         .collect();
 
-    // Fallback: merge sysinfo Components if hwmon returned nothing (e.g. restricted container/VM)
     if sensors.is_empty() {
         for comp in components {
             if let Some(temp_c) = comp.temperature() {
@@ -635,7 +745,7 @@ pub fn collect_sensors_and_fans(
         }
     }
 
-    // Merge NVIDIA/GPU temperatures if not already present from hwmon (NVIDIA proprietary driver does not expose hwmon)
+    // Merge NVIDIA/GPU temperatures if not already present from hwmon
     for (idx, gpu) in gpus.iter().enumerate() {
         if let Some(t) = gpu.temp_c {
             let chip = gpu.vendor.clone();
@@ -693,6 +803,305 @@ pub fn summarize_category_temp(sensors: &[SensorReading], cat: SensorCategory) -
         .filter(|s| s.category == cat)
         .map(|s| s.temp_c)
         .reduce(f32::max)
+}
+
+// ---------------------------------------------------------------------------
+// Thermal / Fan Profiles & Privileged Sysfs Fan Control (Polkit / pkexec)
+// ---------------------------------------------------------------------------
+
+pub fn read_thermal_profiles() -> Vec<ThermalProfile> {
+    let mut profiles = Vec::new();
+
+    // 1. Modern Linux kernel class interface (/sys/class/platform-profile/platform-profile-*)
+    let class_root = Path::new("/sys/class/platform-profile");
+    if let Ok(entries) = fs::read_dir(class_root) {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let profile_path = dir.join("profile");
+            let choices_path = dir.join("choices");
+            if let (Some(current), Some(raw_choices)) =
+                (read_trimmed(&profile_path), read_trimmed(&choices_path))
+            {
+                let choices: Vec<String> = raw_choices
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+                if !choices.is_empty() {
+                    let name = read_trimmed(&dir.join("name")).unwrap_or_else(|| {
+                        dir.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "platform-profile".to_string())
+                    });
+                    profiles.push(ThermalProfile {
+                        name,
+                        path: profile_path.to_string_lossy().into_owned(),
+                        current,
+                        choices,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: legacy /sys/firmware/acpi/platform_profile
+    if profiles.is_empty() {
+        let profile_path = Path::new("/sys/firmware/acpi/platform_profile");
+        let choices_path = Path::new("/sys/firmware/acpi/platform_profile_choices");
+        if let (Some(current), Some(raw_choices)) =
+            (read_trimmed(profile_path), read_trimmed(choices_path))
+        {
+            let choices: Vec<String> = raw_choices
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            if !choices.is_empty() {
+                profiles.push(ThermalProfile {
+                    name: "ACPI Platform".to_string(),
+                    path: profile_path.to_string_lossy().into_owned(),
+                    current,
+                    choices,
+                });
+            }
+        }
+    }
+
+    profiles
+}
+
+pub fn is_allowed_sysfs_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    path.starts_with("/sys/class/hwmon/")
+        || path.starts_with("/sys/class/platform-profile/")
+        || path.starts_with("/sys/firmware/acpi/")
+}
+
+fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    for (p, _) in writes {
+        if !is_allowed_sysfs_path(p) {
+            return Err(format!("Blocked invalid sysfs path: {}", p.display()));
+        }
+    }
+
+    // Try direct write first (works if running as root or with custom udev rules).
+    let mut need_elevated = false;
+    for (p, val) in writes {
+        match fs::write(p, val) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                need_elevated = true;
+                break;
+            }
+            Err(e) => {
+                return Err(format!("Failed to write {}: {e}", p.display()));
+            }
+        }
+    }
+
+    if !need_elevated {
+        return Ok(());
+    }
+
+    // Escalate cleanly via Linux Polkit (`pkexec`) with validated positional arguments.
+    if writes.len() == 1 {
+        let (path, val) = writes[0];
+        let path_str = path.to_string_lossy().into_owned();
+        let mut child = Command::new("pkexec")
+            .args(["/usr/bin/tee", &path_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to launch pkexec: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(val.as_bytes());
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("pkexec wait failed: {e}"))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if err.is_empty() {
+                Err("Authentication cancelled or failed".to_string())
+            } else {
+                Err(format!("Fan control failed: {err}"))
+            }
+        }
+    } else if writes.len() == 2 {
+        let p0 = writes[0].0.to_string_lossy().into_owned();
+        let v0 = writes[0].1;
+        let p1 = writes[1].0.to_string_lossy().into_owned();
+        let v1 = writes[1].1;
+
+        let output = Command::new("pkexec")
+            .args([
+                "/bin/sh",
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && printf '%s' \"$3\" > \"$4\"",
+                "_",
+                v0,
+                &p0,
+                v1,
+                &p1,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed to launch pkexec: {e}"))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if err.is_empty() {
+                Err("Authentication cancelled or failed".to_string())
+            } else {
+                Err(format!("Fan control failed: {err}"))
+            }
+        }
+    } else {
+        Err("Unsupported batch sysfs write count".to_string())
+    }
+}
+
+pub fn set_fan_mode(hwmon_path: &str, pwm_index: u32, mode: u8) -> Result<String, String> {
+    if mode > 2 {
+        return Err(format!("Unsupported fan PWM mode: {mode}"));
+    }
+    let enable_path = Path::new(hwmon_path).join(format!("pwm{pwm_index}_enable"));
+    let mode_str = mode.to_string();
+    write_sysfs_values(&[(&enable_path, &mode_str)])?;
+
+    let label = match mode {
+        0 => "Full Speed (100%)",
+        1 => "Manual",
+        2 => "Auto",
+        _ => "Updated",
+    };
+    Ok(format!("Fan pwm{pwm_index} set to {label}"))
+}
+
+pub fn set_fan_manual_pct(
+    hwmon_path: &str,
+    pwm_index: u32,
+    pwm_max: u32,
+    pct: f32,
+) -> Result<String, String> {
+    let clamped_pct = pct.clamp(0.0, 100.0);
+    let max_val = pwm_max.max(1);
+    let raw = ((clamped_pct / 100.0) * max_val as f32).round() as u32;
+    let raw_clamped = raw.min(max_val);
+
+    let enable_path = Path::new(hwmon_path).join(format!("pwm{pwm_index}_enable"));
+    let pwm_path = Path::new(hwmon_path).join(format!("pwm{pwm_index}"));
+    let raw_str = raw_clamped.to_string();
+
+    if enable_path.exists() {
+        write_sysfs_values(&[(&enable_path, "1"), (&pwm_path, &raw_str)])?;
+    } else {
+        write_sysfs_values(&[(&pwm_path, &raw_str)])?;
+    }
+
+    Ok(format!(
+        "Fan pwm{pwm_index} set to Manual {clamped_pct:.0}% (PWM {raw_clamped}/{max_val})"
+    ))
+}
+
+pub fn set_thermal_profile(path: &str, profile: &str) -> Result<String, String> {
+    let profile_path = Path::new(path);
+    if !is_allowed_sysfs_path(profile_path) {
+        return Err("Invalid thermal profile path".to_string());
+    }
+
+    let choices_path = if profile_path
+        .file_name()
+        .map(|f| f == "platform_profile")
+        .unwrap_or(false)
+    {
+        profile_path.with_file_name("platform_profile_choices")
+    } else {
+        profile_path.with_file_name("choices")
+    };
+
+    let valid_choices: Vec<String> = read_trimmed(&choices_path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+
+    if !valid_choices.iter().any(|c| c == profile) {
+        return Err(format!("Unsupported thermal profile: {profile}"));
+    }
+
+    write_sysfs_values(&[(profile_path, profile)])?;
+    Ok(format!("Thermal / fan profile set to '{profile}'"))
+}
+
+pub fn set_fan_profile_and_mode(
+    hwmon_path: &str,
+    pwm_index: u32,
+    mode: u8,
+    profile_path: Option<&str>,
+    profile: Option<&str>,
+) -> Result<String, String> {
+    if mode > 2 {
+        return Err(format!("Unsupported fan PWM mode: {mode}"));
+    }
+
+    let enable_path = Path::new(hwmon_path).join(format!("pwm{pwm_index}_enable"));
+    let mode_str = mode.to_string();
+
+    if let (Some(p_path_str), Some(prof)) = (profile_path, profile) {
+        let p_path = Path::new(p_path_str);
+        if !is_allowed_sysfs_path(p_path) {
+            return Err("Invalid thermal profile path".to_string());
+        }
+        let choices_path = if p_path
+            .file_name()
+            .map(|f| f == "platform_profile")
+            .unwrap_or(false)
+        {
+            p_path.with_file_name("platform_profile_choices")
+        } else {
+            p_path.with_file_name("choices")
+        };
+        let valid_choices: Vec<String> = read_trimmed(&choices_path)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        if !valid_choices.iter().any(|c| c == prof) {
+            return Err(format!("Unsupported thermal profile: {prof}"));
+        }
+
+        write_sysfs_values(&[(&enable_path, &mode_str), (p_path, prof)])?;
+        Ok(format!("Fan speed level set to '{}'", prof.to_uppercase()))
+    } else {
+        write_sysfs_values(&[(&enable_path, &mode_str)])?;
+        let label = match mode {
+            0 => "Full Speed (100%)",
+            1 => "Manual",
+            2 => "Auto",
+            _ => "Updated",
+        };
+        Ok(format!("Fan speed set to {label}"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -783,7 +1192,6 @@ pub fn compute_disk_io(
         }
     }
 
-    // Linux /proc/diskstats reports 512-byte sectors.
     let read_mbs = (delta_read_sectors as f32 * 512.0 / (1024.0 * 1024.0)) / dt;
     let write_mbs = (delta_write_sectors as f32 * 512.0 / (1024.0 * 1024.0)) / dt;
     (read_mbs, write_mbs, max_busy_pct)
@@ -1046,6 +1454,32 @@ mod tests {
     }
 
     #[test]
+    fn rc6_usage_calculation() {
+        // 750ms idle out of 1000ms => 25% busy
+        assert!((compute_rc6_usage_pct(1000, 1750, 1.0) - 25.0).abs() < 0.01);
+        // 1000ms idle out of 1000ms => 0% busy
+        assert!((compute_rc6_usage_pct(5000, 6000, 1.0) - 0.0).abs() < 0.01);
+        // 0ms idle out of 1000ms => 100% busy
+        assert!((compute_rc6_usage_pct(5000, 5000, 1.0) - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sysfs_path_validation() {
+        assert!(is_allowed_sysfs_path(Path::new("/sys/class/hwmon/hwmon6/pwm1_enable")));
+        assert!(is_allowed_sysfs_path(Path::new(
+            "/sys/class/platform-profile/platform-profile-0/profile"
+        )));
+        assert!(is_allowed_sysfs_path(Path::new(
+            "/sys/firmware/acpi/platform_profile"
+        )));
+        assert!(!is_allowed_sysfs_path(Path::new("/etc/passwd")));
+        assert!(!is_allowed_sysfs_path(Path::new(
+            "/sys/class/hwmon/../../etc/shadow"
+        )));
+        assert!(!is_allowed_sysfs_path(Path::new("relative/path")));
+    }
+
+    #[test]
     fn parse_and_compute_diskstats() {
         let sample1 = "\
  259       0 nvme0n1 100 0 2000 50 50 0 1000 20 0 500 70
@@ -1065,7 +1499,6 @@ mod tests {
         assert_eq!(d1.devices.len(), 1);
 
         let (read_mbs, write_mbs, busy_pct) = compute_disk_io(&d1, &d2, 1.0);
-        // 4096 sectors * 512B = 2.0 MB/s read; 2048 sectors * 512B = 1.0 MB/s write; 500ms/1000ms = 50% busy
         assert!((read_mbs - 2.0).abs() < 0.01);
         assert!((write_mbs - 1.0).abs() < 0.01);
         assert!((busy_pct - 50.0).abs() < 0.01);

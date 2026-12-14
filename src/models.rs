@@ -10,12 +10,38 @@ pub const HISTORY_LEN: usize = 60;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
+pub struct GpuHistory {
+    pub usage_pct: VecDeque<Option<f32>>,
+    pub temp_c: VecDeque<Option<f32>>,
+    pub vram_pct: VecDeque<Option<f32>>,
+    pub clock_mhz: VecDeque<Option<f32>>,
+}
+
+impl Default for GpuHistory {
+    fn default() -> Self {
+        Self {
+            usage_pct: VecDeque::with_capacity(HISTORY_LEN),
+            temp_c: VecDeque::with_capacity(HISTORY_LEN),
+            vram_pct: VecDeque::with_capacity(HISTORY_LEN),
+            clock_mhz: VecDeque::with_capacity(HISTORY_LEN),
+        }
+    }
+}
+
+impl GpuHistory {
+    pub fn push(&mut self, gpu: &GpuMetrics) {
+        MetricHistory::push_capped(&mut self.usage_pct, gpu.usage_pct);
+        MetricHistory::push_capped(&mut self.temp_c, gpu.temp_c);
+        MetricHistory::push_capped(&mut self.vram_pct, gpu.vram_pct());
+        MetricHistory::push_capped(&mut self.clock_mhz, gpu.clock_mhz.map(|c| c as f32));
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct MetricHistory {
     pub cpu_pct: VecDeque<Option<f32>>,
     pub cpu_temp: VecDeque<Option<f32>>,
-    pub gpu_pct: VecDeque<Option<f32>>,
-    pub gpu_temp: VecDeque<Option<f32>>,
-    pub gpu_vram_pct: VecDeque<Option<f32>>,
+    pub gpus: Vec<GpuHistory>,
     pub ram_pct: VecDeque<Option<f32>>,
     pub disk_busy_pct: VecDeque<Option<f32>>,
     pub disk_read_mbs: VecDeque<Option<f32>>,
@@ -29,9 +55,7 @@ impl Default for MetricHistory {
         Self {
             cpu_pct: VecDeque::with_capacity(HISTORY_LEN),
             cpu_temp: VecDeque::with_capacity(HISTORY_LEN),
-            gpu_pct: VecDeque::with_capacity(HISTORY_LEN),
-            gpu_temp: VecDeque::with_capacity(HISTORY_LEN),
-            gpu_vram_pct: VecDeque::with_capacity(HISTORY_LEN),
+            gpus: Vec::new(),
             ram_pct: VecDeque::with_capacity(HISTORY_LEN),
             disk_busy_pct: VecDeque::with_capacity(HISTORY_LEN),
             disk_read_mbs: VecDeque::with_capacity(HISTORY_LEN),
@@ -43,7 +67,7 @@ impl Default for MetricHistory {
 }
 
 impl MetricHistory {
-    fn push_capped(buf: &mut VecDeque<Option<f32>>, value: Option<f32>) {
+    pub(crate) fn push_capped(buf: &mut VecDeque<Option<f32>>, value: Option<f32>) {
         if buf.len() >= HISTORY_LEN {
             buf.pop_front();
         }
@@ -55,9 +79,7 @@ impl MetricHistory {
         &mut self,
         cpu_pct: f32,
         cpu_temp: Option<f32>,
-        gpu_pct: Option<f32>,
-        gpu_temp: Option<f32>,
-        gpu_vram_pct: Option<f32>,
+        gpus: &[GpuMetrics],
         ram_pct: f32,
         disk_busy_pct: f32,
         disk_read_mbs: f32,
@@ -67,9 +89,14 @@ impl MetricHistory {
     ) {
         Self::push_capped(&mut self.cpu_pct, Some(cpu_pct));
         Self::push_capped(&mut self.cpu_temp, cpu_temp);
-        Self::push_capped(&mut self.gpu_pct, gpu_pct);
-        Self::push_capped(&mut self.gpu_temp, gpu_temp);
-        Self::push_capped(&mut self.gpu_vram_pct, gpu_vram_pct);
+
+        if self.gpus.len() < gpus.len() {
+            self.gpus.resize_with(gpus.len(), GpuHistory::default);
+        }
+        for (hist, gpu) in self.gpus.iter_mut().zip(gpus.iter()) {
+            hist.push(gpu);
+        }
+
         Self::push_capped(&mut self.ram_pct, Some(ram_pct));
         Self::push_capped(&mut self.disk_busy_pct, Some(disk_busy_pct));
         Self::push_capped(&mut self.disk_read_mbs, Some(disk_read_mbs));
@@ -94,6 +121,7 @@ pub struct GpuMetrics {
     pub fan_pct: Option<f32>,
     pub power_w: Option<f32>,
     pub clock_mhz: Option<u64>,
+    pub max_clock_mhz: Option<u64>,
 }
 
 impl GpuMetrics {
@@ -151,6 +179,38 @@ pub struct FanReading {
     pub chip: String,
     pub label: String,
     pub rpm: u32,
+    /// Path to the parent hwmon directory (e.g. `/sys/class/hwmon/hwmon6`).
+    pub hwmon_path: String,
+    /// PWM channel index (`1` for `pwm1` / `pwm1_enable`), if controllable.
+    pub pwm_index: Option<u32>,
+    /// Current `pwm<N>_enable` value (`0` = Full Speed, `1` = Manual, `2` = Auto).
+    pub pwm_enable: Option<u8>,
+    /// Current manual PWM percentage (`0.0..=100.0`), if `pwm<N>` exists.
+    pub pwm_pct: Option<f32>,
+    /// True if a writable `pwm<N>` value file exists for 0–100% slider control.
+    pub has_manual_pwm: bool,
+    /// Maximum raw PWM value (typically 255).
+    pub pwm_max: u32,
+}
+
+impl FanReading {
+    pub fn mode_label(&self) -> &'static str {
+        match self.pwm_enable {
+            Some(0) => "Full Speed",
+            Some(1) => "Manual",
+            Some(2) => "Auto",
+            Some(_) => "Firmware",
+            None => "Read-only",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ThermalProfile {
+    pub name: String,
+    pub path: String,
+    pub current: String,
+    pub choices: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +325,7 @@ pub struct SystemSnapshot {
     pub battery: BatteryHealth,
     pub sensors: Vec<SensorReading>,
     pub fans: Vec<FanReading>,
+    pub thermal_profiles: Vec<ThermalProfile>,
     pub processes: Vec<ProcessEntry>,
     pub history: MetricHistory,
     pub hardware_texts: HardwareTexts,
@@ -299,6 +360,7 @@ impl Default for SystemSnapshot {
             battery: BatteryHealth::default(),
             sensors: Vec::new(),
             fans: Vec::new(),
+            thermal_profiles: Vec::new(),
             processes: Vec::new(),
             history: MetricHistory::default(),
             hardware_texts: HardwareTexts::default(),
@@ -318,6 +380,28 @@ pub enum CollectorCommand {
     RefreshStaticHardware,
     TerminateProcess(u32),
     KillProcess(u32),
+    SetFanMode {
+        hwmon_path: String,
+        pwm_index: u32,
+        mode: u8,
+    },
+    SetFanProfileAndMode {
+        hwmon_path: String,
+        pwm_index: u32,
+        mode: u8,
+        profile_path: Option<String>,
+        profile: Option<String>,
+    },
+    SetFanManualPct {
+        hwmon_path: String,
+        pwm_index: u32,
+        pwm_max: u32,
+        pct: f32,
+    },
+    SetThermalProfile {
+        path: String,
+        profile: String,
+    },
     SetInterval(Duration),
     SetPaused(bool),
     Shutdown,
@@ -567,15 +651,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metric_history_caps_at_history_len() {
+    fn metric_history_tracks_multiple_gpus_and_caps() {
         let mut hist = MetricHistory::default();
+        let gpus = vec![
+            GpuMetrics {
+                name: "RTX 4060".to_string(),
+                vendor: "NVIDIA".to_string(),
+                usage_pct: Some(42.0),
+                temp_c: Some(55.0),
+                vram_used_mb: Some(2048),
+                vram_total_mb: Some(8192),
+                clock_mhz: Some(1800),
+                ..Default::default()
+            },
+            GpuMetrics {
+                name: "Intel Iris Xe".to_string(),
+                vendor: "Intel".to_string(),
+                usage_pct: Some(15.0),
+                clock_mhz: Some(450),
+                max_clock_mhz: Some(1500),
+                ..Default::default()
+            },
+        ];
+
         for i in 0..(HISTORY_LEN + 25) {
             hist.push_sample(
                 i as f32,
                 Some(45.0),
-                None,
-                None,
-                None,
+                &gpus,
                 50.0,
                 10.0,
                 1.5,
@@ -585,9 +688,12 @@ mod tests {
             );
         }
         assert_eq!(hist.cpu_pct.len(), HISTORY_LEN);
-        assert_eq!(hist.gpu_pct.len(), HISTORY_LEN);
+        assert_eq!(hist.gpus.len(), 2);
+        assert_eq!(hist.gpus[0].usage_pct.len(), HISTORY_LEN);
+        assert_eq!(hist.gpus[1].usage_pct.back(), Some(&Some(15.0)));
+        assert_eq!(hist.gpus[1].temp_c.back(), Some(&None));
+        assert_eq!(hist.gpus[1].clock_mhz.back(), Some(&Some(450.0)));
         assert_eq!(hist.cpu_pct.front(), Some(&Some(25.0)));
-        assert_eq!(hist.gpu_pct.back(), Some(&None));
     }
 
     #[test]

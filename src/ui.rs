@@ -1,18 +1,18 @@
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Frame, Grid, Layout, Margin, Pos2, ProgressBar, RichText,
-    Rounding, ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, Ui, Vec2,
+    Rounding, ScrollArea, Sense, Shape, Slider, Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
 
 use crate::collector::{spawn_collector, CollectorHandle};
 use crate::models::{
     format_duration, format_rate_bps, format_size, format_speed_mbs, temp_color, usage_color,
-    AppTheme, CollectorCommand, HardwareSubTab, MainTab, ProcessEntry, SensorCategory, SortColumn,
-    SystemSnapshot, HISTORY_LEN,
+    AppTheme, CollectorCommand, GpuMetrics, HardwareSubTab, MainTab, ProcessEntry, SensorCategory,
+    SortColumn, SystemSnapshot, HISTORY_LEN,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +39,12 @@ pub struct TaskManagerApp {
     selected_pid: Option<u32>,
     confirm_action: Option<(u32, PendingKillKind)>,
 
-    // Sensor filter
+    // Sensor filter & per-fan slider memory
     sensor_filter: Option<SensorCategory>,
+    fan_slider_pcts: HashMap<(String, u32), f32>,
+    /// Stores `(selected_step, last_hw_step)` so dragging isn't overwritten by refreshes
+    /// while still syncing automatically if hardware state changes externally.
+    fan_step_sliders: HashMap<String, (usize, usize)>,
 }
 
 impl TaskManagerApp {
@@ -63,6 +67,8 @@ impl TaskManagerApp {
             selected_pid: None,
             confirm_action: None,
             sensor_filter: None,
+            fan_slider_pcts: HashMap::new(),
+            fan_step_sliders: HashMap::new(),
         }
     }
 
@@ -79,7 +85,7 @@ impl TaskManagerApp {
     }
 
     // -----------------------------------------------------------------------
-    // Header & Summary Cards
+    // Header & Summary Cards (shows ALL GPUs as dedicated cards)
     // -----------------------------------------------------------------------
 
     fn render_header(&mut self, ctx: &egui::Context) {
@@ -136,7 +142,12 @@ impl TaskManagerApp {
     }
 
     fn render_summary_cards(&self, ui: &mut Ui, snap: &SystemSnapshot) {
-        ui.columns(6, |cols| {
+        let gpu_slots = snap.gpus.len().clamp(1, 3);
+        let total_cols = 5 + gpu_slots;
+
+        ui.columns(total_cols, |cols| {
+            let mut col_idx = 0;
+
             // 1. CPU
             let cpu_temp_str = snap
                 .cpu_temp_c
@@ -148,66 +159,38 @@ impl TaskManagerApp {
                 cpu_temp_str
             };
             render_card(
-                &mut cols[0],
+                &mut cols[col_idx],
                 "CPU",
                 &format!("{:.1}%", snap.cpu_usage_pct),
                 &cpu_sub,
                 snap.cpu_usage_pct / 100.0,
                 usage_color(snap.cpu_usage_pct),
             );
+            col_idx += 1;
 
-            // 2. GPU
-            let gpu_title = if snap.gpus.len() > 1 {
-                format!("GPU ({})", snap.gpus.len())
-            } else {
-                "GPU".to_string()
-            };
-            let (gpu_val, gpu_sub, gpu_frac, gpu_accent) = if let Some(gpu) = snap.gpus.first() {
-                let pct = gpu.usage_pct;
-                let temp = gpu
-                    .temp_c
-                    .map(|t| format!("{t:.0}°C"))
-                    .unwrap_or_else(|| "Temp N/A".to_string());
-                let vram = match (gpu.vram_used_mb, gpu.vram_total_mb) {
-                    (Some(u), Some(t)) => format!("{u}/{t} MB"),
-                    _ => gpu
-                        .clock_mhz
-                        .map(|c| format!("{c} MHz"))
-                        .unwrap_or_else(|| "VRAM N/A".to_string()),
-                };
-                let val_str = pct
-                    .map(|p| format!("{p:.1}%"))
-                    .unwrap_or_else(|| temp.clone());
-                let sub_str = if pct.is_some() {
-                    format!("{vram} | {temp}")
-                } else {
-                    vram
-                };
-                let frac = pct
-                    .map(|p| p / 100.0)
-                    .or_else(|| gpu.temp_c.map(|t| t / 105.0))
-                    .unwrap_or(0.0);
-                let color = pct
-                    .map(usage_color)
-                    .or_else(|| gpu.temp_c.map(temp_color))
-                    .unwrap_or(Color32::from_rgb(155, 89, 182));
-                (val_str, sub_str, frac, color)
-            } else {
-                (
-                    "N/A".to_string(),
-                    "No GPU telemetry".to_string(),
+            // 2. One dedicated card per detected GPU (e.g. GPU 1 · NVIDIA, GPU 2 · Intel)
+            if snap.gpus.is_empty() {
+                render_card(
+                    &mut cols[col_idx],
+                    "GPU",
+                    "N/A",
+                    "No GPU telemetry",
                     0.0,
                     Color32::from_rgb(155, 89, 182),
-                )
-            };
-            render_card(
-                &mut cols[1],
-                &gpu_title,
-                &gpu_val,
-                &gpu_sub,
-                gpu_frac,
-                gpu_accent,
-            );
+                );
+                col_idx += 1;
+            } else {
+                for (g_idx, gpu) in snap.gpus.iter().take(gpu_slots).enumerate() {
+                    let title = if snap.gpus.len() > 1 {
+                        format!("GPU {} · {}", g_idx + 1, gpu.vendor)
+                    } else {
+                        format!("GPU · {}", gpu.vendor)
+                    };
+                    let (val, sub, frac, accent) = format_gpu_card(gpu);
+                    render_card(&mut cols[col_idx], &title, &val, &sub, frac, accent);
+                    col_idx += 1;
+                }
+            }
 
             // 3. RAM
             let ram_sub = format!(
@@ -216,15 +199,16 @@ impl TaskManagerApp {
                 format_size(Some(snap.ram_total_bytes), "B")
             );
             render_card(
-                &mut cols[2],
+                &mut cols[col_idx],
                 "RAM",
                 &format!("{:.1}%", snap.ram_pct),
                 &ram_sub,
                 snap.ram_pct / 100.0,
                 usage_color(snap.ram_pct),
             );
+            col_idx += 1;
 
-            // 4. Storage / ROM (Space + Live Busy % + Throughput + Temp)
+            // 4. Storage / ROM
             let disk_temp = snap
                 .storage_temp_c
                 .map(|t| format!(" | {t:.0}°C"))
@@ -236,29 +220,31 @@ impl TaskManagerApp {
                 format_speed_mbs(snap.disk_write_mbs)
             );
             render_card(
-                &mut cols[3],
+                &mut cols[col_idx],
                 "Storage / ROM",
                 &format!("{:.1}%", snap.root_disk_pct),
                 &disk_sub,
                 snap.root_disk_pct / 100.0,
                 usage_color(snap.root_disk_pct.max(snap.disk_busy_pct)),
             );
+            col_idx += 1;
 
             // 5. Network
             let net_total = snap.net_down_mbs + snap.net_up_mbs;
             let net_sub = format!(
-                "Down {} | Up {}",
+                "↓ {} | ↑ {}",
                 format_speed_mbs(snap.net_down_mbs),
                 format_speed_mbs(snap.net_up_mbs)
             );
             render_card(
-                &mut cols[4],
+                &mut cols[col_idx],
                 "Network",
                 &format_speed_mbs(net_total),
                 &net_sub,
                 (net_total / 50.0).clamp(0.0, 1.0),
                 Color32::from_rgb(52, 152, 219),
             );
+            col_idx += 1;
 
             // 6. Battery
             let (bat_val, bat_sub, bat_frac, bat_color) = match snap.battery.charge_pct {
@@ -297,7 +283,7 @@ impl TaskManagerApp {
                 ),
             };
             render_card(
-                &mut cols[5],
+                &mut cols[col_idx],
                 "Battery",
                 &bat_val,
                 &bat_sub,
@@ -350,7 +336,6 @@ impl TaskManagerApp {
 
         let shown_count = filtered.len().min(400);
 
-        // Filter & Sort bar
         ui.horizontal(|ui| {
             ui.label("Search:");
             ui.add(
@@ -384,7 +369,6 @@ impl TaskManagerApp {
 
         ui.add_space(6.0);
 
-        // Reserve space at bottom for the selected-process inspector bar
         let details_height = if self.selected_pid.is_some() {
             115.0
         } else {
@@ -403,7 +387,6 @@ impl TaskManagerApp {
                     .min_col_width(80.0)
                     .spacing([14.0, 4.0])
                     .show(ui, |ui| {
-                        // Sortable headers
                         self.sort_header(ui, "PID", SortColumn::Pid);
                         self.sort_header(ui, "Process Name", SortColumn::Name);
                         self.sort_header(ui, "CPU %", SortColumn::Cpu);
@@ -486,7 +469,6 @@ impl TaskManagerApp {
         ui.add_space(6.0);
         ui.separator();
 
-        // Selected process inspector & End Task / Force Kill controls
         if let Some(sel_pid) = self.selected_pid {
             if let Some(p) = snap.processes.iter().find(|item| item.pid == sel_pid) {
                 ui.horizontal(|ui| {
@@ -519,9 +501,10 @@ impl TaskManagerApp {
                                         CollectorCommand::KillProcess(sel_pid),
                                     ),
                                 };
-                                let confirm_btn =
-                                    egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-                                        .fill(fill);
+                                let confirm_btn = egui::Button::new(
+                                    RichText::new(label).color(Color32::WHITE).strong(),
+                                )
+                                .fill(fill);
                                 if ui.add(confirm_btn).clicked() {
                                     self.send_cmd(cmd);
                                     self.confirm_action = None;
@@ -605,7 +588,7 @@ impl TaskManagerApp {
     }
 
     // -----------------------------------------------------------------------
-    // Tab 2: Performance (Real-time Graphs + Multi-GPU + Per-Core Bars)
+    // Tab 2: Performance (Real-time Graphs for CPU, ALL GPUs, RAM, Disk, Net)
     // -----------------------------------------------------------------------
 
     fn render_performance_tab(&self, ui: &mut Ui, snap: &SystemSnapshot) {
@@ -641,117 +624,146 @@ impl TaskManagerApp {
                     );
                 });
 
-                ui.add_space(10.0);
+                // Dedicated chart rows for EVERY detected GPU (NVIDIA + Intel/AMD)
+                let gpu_accent_palette = [
+                    Color32::from_rgb(155, 89, 182),
+                    Color32::from_rgb(0, 180, 216),
+                    Color32::from_rgb(230, 126, 34),
+                ];
 
-                // Row 2: GPU Usage / VRAM & GPU Temperature
-                let gpu_title = snap
-                    .gpus
-                    .first()
-                    .map(|g| format!("GPU Usage & VRAM — {}", g.name))
-                    .unwrap_or_else(|| "GPU Usage & VRAM".to_string());
-                let gpu_extra = snap
-                    .gpus
-                    .first()
-                    .map(|g| {
-                        let mut parts = Vec::new();
-                        if let Some(c) = g.clock_mhz {
-                            parts.push(format!("{c} MHz"));
-                        }
-                        if let Some(f) = g.fan_pct {
-                            parts.push(format!("Fan {f:.0}%"));
-                        }
-                        if let Some(w) = g.power_w {
-                            parts.push(format!("{w:.1}W"));
-                        }
-                        if parts.is_empty() {
-                            "GPU Temperature".to_string()
+                for (idx, gpu) in snap.gpus.iter().enumerate() {
+                    let Some(gpu_hist) = snap.history.gpus.get(idx) else {
+                        continue;
+                    };
+
+                    ui.add_space(10.0);
+
+                    let gpu_color = gpu_accent_palette[idx % gpu_accent_palette.len()];
+                    let has_vram = gpu.vram_total_mb.is_some();
+                    let left_title = if has_vram {
+                        format!(
+                            "GPU {} [{}] Usage & VRAM — {}",
+                            idx + 1,
+                            gpu.vendor,
+                            truncate_str(&gpu.name, 38)
+                        )
+                    } else {
+                        format!(
+                            "GPU {} [{}] Usage — {}",
+                            idx + 1,
+                            gpu.vendor,
+                            truncate_str(&gpu.name, 42)
+                        )
+                    };
+
+                    let mut extra_parts = Vec::new();
+                    if let Some(c) = gpu.clock_mhz {
+                        if let Some(max_c) = gpu.max_clock_mhz {
+                            extra_parts.push(format!("{c}/{max_c} MHz"));
                         } else {
-                            format!("GPU Temperature ({})", parts.join(" | "))
+                            extra_parts.push(format!("{c} MHz"));
                         }
-                    })
-                    .unwrap_or_else(|| "GPU Temperature".to_string());
+                    }
+                    if let Some(f) = gpu.fan_pct {
+                        extra_parts.push(format!("Fan {f:.0}%"));
+                    }
+                    if let Some(w) = gpu.power_w {
+                        extra_parts.push(format!("{w:.1}W"));
+                    }
 
-                ui.columns(2, |cols| {
-                    draw_line_chart(
-                        &mut cols[0],
-                        &gpu_title,
-                        &[
-                            (
-                                "GPU %",
-                                &snap.history.gpu_pct,
-                                Color32::from_rgb(155, 89, 182),
-                            ),
-                            (
-                                "VRAM %",
-                                &snap.history.gpu_vram_pct,
-                                Color32::from_rgb(52, 152, 219),
-                            ),
-                        ],
-                        100.0,
-                        "%",
-                        130.0,
-                    );
-                    draw_line_chart(
-                        &mut cols[1],
-                        &gpu_extra,
-                        &[(
-                            "GPU °C",
-                            &snap.history.gpu_temp,
-                            Color32::from_rgb(243, 156, 18),
-                        )],
-                        105.0,
-                        "°C",
-                        130.0,
-                    );
-                });
+                    let has_temp_data = gpu.temp_c.is_some()
+                        || gpu_hist.temp_c.iter().any(|v| v.is_some());
 
-                // Show compact multi-GPU bar if more than 1 GPU is detected (e.g. hybrid laptop)
-                if snap.gpus.len() > 1 {
-                    ui.add_space(6.0);
-                    Frame::group(ui.style())
-                        .inner_margin(Margin::same(8.0))
-                        .rounding(Rounding::same(6.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("All Detected GPUs").strong());
-                            ui.add_space(4.0);
-                            for (i, g) in snap.gpus.iter().enumerate() {
-                                let usage = g
-                                    .usage_pct
-                                    .map(|v| format!("{v:.1}%"))
-                                    .unwrap_or_else(|| "N/A".to_string());
-                                let temp = g
-                                    .temp_c
-                                    .map(|t| format!("{t:.1}°C"))
-                                    .unwrap_or_else(|| "N/A".to_string());
-                                let vram = match (g.vram_used_mb, g.vram_total_mb) {
-                                    (Some(u), Some(t)) => format!("{u}/{t} MB"),
-                                    _ => "N/A".to_string(),
-                                };
-                                let clock = g
-                                    .clock_mhz
-                                    .map(|c| format!("{c} MHz"))
-                                    .unwrap_or_else(|| "N/A".to_string());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "GPU {} [{}] {} — Usage: {} | Temp: {} | VRAM: {} | Clock: {}",
-                                        i + 1,
-                                        g.vendor,
-                                        g.name,
-                                        usage,
-                                        temp,
-                                        vram,
-                                        clock
-                                    ))
-                                    .small()
-                                    .monospace(),
-                                );
-                            }
-                        });
+                    ui.columns(2, |cols| {
+                        if has_vram {
+                            draw_line_chart(
+                                &mut cols[0],
+                                &left_title,
+                                &[
+                                    ("GPU %", &gpu_hist.usage_pct, gpu_color),
+                                    (
+                                        "VRAM %",
+                                        &gpu_hist.vram_pct,
+                                        Color32::from_rgb(52, 152, 219),
+                                    ),
+                                ],
+                                100.0,
+                                "%",
+                                130.0,
+                            );
+                        } else {
+                            draw_line_chart(
+                                &mut cols[0],
+                                &left_title,
+                                &[("GPU %", &gpu_hist.usage_pct, gpu_color)],
+                                100.0,
+                                "%",
+                                130.0,
+                            );
+                        }
+
+                        if has_temp_data {
+                            let right_title = if extra_parts.is_empty() {
+                                format!("GPU {} [{}] Temperature", idx + 1, gpu.vendor)
+                            } else {
+                                format!(
+                                    "GPU {} [{}] Temperature ({})",
+                                    idx + 1,
+                                    gpu.vendor,
+                                    extra_parts.join(" | ")
+                                )
+                            };
+                            draw_line_chart(
+                                &mut cols[1],
+                                &right_title,
+                                &[(
+                                    "GPU °C",
+                                    &gpu_hist.temp_c,
+                                    Color32::from_rgb(243, 156, 18),
+                                )],
+                                105.0,
+                                "°C",
+                                130.0,
+                            );
+                        } else {
+                            let clock_peak = gpu
+                                .max_clock_mhz
+                                .map(|m| m as f32)
+                                .or_else(|| {
+                                    gpu_hist
+                                        .clock_mhz
+                                        .iter()
+                                        .filter_map(|v| *v)
+                                        .reduce(f32::max)
+                                        .map(|m| (m * 1.2).max(500.0))
+                                })
+                                .unwrap_or(1500.0)
+                                .max(300.0);
+                            let right_title = format!(
+                                "GPU {} [{}] Core Clock (Max {:.0} MHz)",
+                                idx + 1,
+                                gpu.vendor,
+                                clock_peak
+                            );
+                            draw_line_chart(
+                                &mut cols[1],
+                                &right_title,
+                                &[(
+                                    "Clock",
+                                    &gpu_hist.clock_mhz,
+                                    Color32::from_rgb(52, 152, 219),
+                                )],
+                                clock_peak,
+                                " MHz",
+                                130.0,
+                            );
+                        }
+                    });
                 }
 
                 ui.add_space(10.0);
 
-                // Row 3: RAM Usage & Disk I/O Throughput
+                // Row: RAM Usage & Disk I/O Throughput
                 let disk_peak = snap
                     .history
                     .disk_read_mbs
@@ -801,7 +813,7 @@ impl TaskManagerApp {
 
                 ui.add_space(10.0);
 
-                // Row 4: Disk / ROM Active Busy % & Network Throughput
+                // Row: Disk / ROM Active Busy % & Network Throughput
                 let net_peak = snap
                     .history
                     .net_down_mbs
@@ -890,40 +902,391 @@ impl TaskManagerApp {
     }
 
     // -----------------------------------------------------------------------
-    // Tab 3: Temperatures & Fans
+    // Tab 3: Temperatures & Fan Control
     // -----------------------------------------------------------------------
 
     fn render_sensors_tab(&mut self, ui: &mut Ui, snap: &SystemSnapshot) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Temperature Filter:");
-            ui.selectable_value(&mut self.sensor_filter, None, "All");
-            for cat in [
-                SensorCategory::Cpu,
-                SensorCategory::Gpu,
-                SensorCategory::Storage,
-                SensorCategory::Motherboard,
-                SensorCategory::Other,
-            ] {
-                ui.selectable_value(&mut self.sensor_filter, Some(cat), cat.label());
-            }
-        });
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        let sensors: Vec<_> = snap
-            .sensors
-            .iter()
-            .filter(|s| self.sensor_filter.is_none() || self.sensor_filter == Some(s.category))
-            .collect();
-
         ScrollArea::vertical()
             .id_salt("sensors_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(RichText::new("Temperature Sensors").size(15.0).strong());
+                // -----------------------------------------------------------
+                // Section 1: Fan Speeds & Interactive Fan Speed Slider
+                // -----------------------------------------------------------
+                ui.label(
+                    RichText::new("Fan Speeds & Control")
+                        .size(16.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+
+                // If no hwmon fan exists but a thermal profile exists, show a profile slider
+                if snap.fans.is_empty() && !snap.thermal_profiles.is_empty() {
+                    for prof in &snap.thermal_profiles {
+                        let choices = ordered_profile_choices(&prof.choices);
+                        if choices.is_empty() {
+                            continue;
+                        }
+                        let hw_idx = choices
+                            .iter()
+                            .position(|c| c == &prof.current)
+                            .unwrap_or(0);
+                        let key = format!("profile:{}", prof.path);
+                        let entry = self
+                            .fan_step_sliders
+                            .entry(key)
+                            .or_insert((hw_idx, hw_idx));
+                        if entry.1 != hw_idx {
+                            *entry = (hw_idx, hw_idx);
+                        }
+                        let max_idx = choices.len().saturating_sub(1);
+                        let selected_idx = &mut entry.0;
+                        *selected_idx = (*selected_idx).min(max_idx);
+                        let mut pending_cmd: Option<CollectorCommand> = None;
+
+                        Frame::group(ui.style())
+                            .inner_margin(Margin::same(10.0))
+                            .rounding(Rounding::same(6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Fan / Thermal Speed ({}):",
+                                            prof.name
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.add(
+                                        Slider::new(selected_idx, 0..=max_idx)
+                                            .show_value(false)
+                                            .step_by(1.0),
+                                    );
+                                    let chosen = &choices[*selected_idx];
+                                    ui.label(
+                                        RichText::new(format_step_label(chosen))
+                                            .strong()
+                                            .color(step_color(chosen)),
+                                    );
+                                    let dirty = *selected_idx != hw_idx;
+                                    let apply_btn = if dirty {
+                                        egui::Button::new(
+                                            RichText::new("Apply").color(Color32::WHITE).strong(),
+                                        )
+                                        .fill(Color32::from_rgb(52, 152, 219))
+                                    } else {
+                                        egui::Button::new("Apply")
+                                    };
+                                    if ui.add_enabled(dirty, apply_btn).clicked() {
+                                        pending_cmd = Some(CollectorCommand::SetThermalProfile {
+                                            path: prof.path.clone(),
+                                            profile: chosen.clone(),
+                                        });
+                                    }
+                                });
+                            });
+                        if let Some(cmd) = pending_cmd {
+                            self.send_cmd(cmd);
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+
+                // Individual hwmon Fans + Slider Controls
+                if snap.fans.is_empty() {
+                    if snap.thermal_profiles.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No fan RPM / PWM channels exposed via /sys/class/hwmon on this system.",
+                            )
+                            .weak(),
+                        );
+                    }
+                } else {
+                    let primary_profile = snap.thermal_profiles.first();
+                    let mut showed_step_slider_note = false;
+
+                    Grid::new("fans_grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([14.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Chip").strong());
+                            ui.label(RichText::new("Fan").strong());
+                            ui.label(RichText::new("Speed (RPM)").strong());
+                            ui.label(RichText::new("Active Level").strong());
+                            ui.label(RichText::new("Fan Speed Slider").strong());
+                            ui.end_row();
+
+                            for fan in &snap.fans {
+                                let frac = (fan.rpm as f32 / 6000.0).clamp(0.0, 1.0);
+                                let col = if fan.rpm == 0 {
+                                    Color32::from_rgb(149, 165, 166)
+                                } else if fan.rpm >= 4500 {
+                                    Color32::from_rgb(231, 76, 60)
+                                } else if fan.rpm >= 3000 {
+                                    Color32::from_rgb(243, 156, 18)
+                                } else {
+                                    Color32::from_rgb(52, 152, 219)
+                                };
+
+                                ui.label(RichText::new(fan.chip.as_str()).small().monospace().weak());
+                                ui.label(fan.label.as_str());
+
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{} RPM", fan.rpm))
+                                            .monospace()
+                                            .strong()
+                                            .color(col),
+                                    );
+                                    ui.add(
+                                        ProgressBar::new(frac)
+                                            .desired_width(135.0)
+                                            .desired_height(6.0)
+                                            .fill(col),
+                                    );
+                                });
+
+                                // Active level badge
+                                let (active_label, active_color) = if fan.pwm_enable == Some(0) {
+                                    (
+                                        "Full Speed (100%)".to_string(),
+                                        Color32::from_rgb(231, 76, 60),
+                                    )
+                                } else if fan.pwm_enable == Some(1) {
+                                    let txt = fan
+                                        .pwm_pct
+                                        .map(|p| format!("Manual ({p:.0}%)"))
+                                        .unwrap_or_else(|| "Manual".to_string());
+                                    (txt, Color32::from_rgb(243, 156, 18))
+                                } else if let Some(prof) = primary_profile.filter(|_| !fan.has_manual_pwm) {
+                                    (
+                                        format_step_label(&prof.current).to_string(),
+                                        step_color(&prof.current),
+                                    )
+                                } else {
+                                    (
+                                        fan.mode_label().to_string(),
+                                        Color32::from_rgb(0, 188, 140),
+                                    )
+                                };
+                                ui.label(RichText::new(active_label).strong().color(active_color));
+
+                                // Interactive Fan Speed Slider
+                                if let Some(pwm_idx) = fan.pwm_index {
+                                    if fan.has_manual_pwm {
+                                        // Full 0–100% continuous PWM slider
+                                        ui.horizontal_wrapped(|ui| {
+                                            let key = (fan.hwmon_path.clone(), pwm_idx);
+                                            let default_pct = fan.pwm_pct.unwrap_or(50.0);
+                                            let slider_pct = self
+                                                .fan_slider_pcts
+                                                .entry(key)
+                                                .or_insert(default_pct);
+                                            ui.spacing_mut().slider_width = 180.0;
+                                            ui.add(
+                                                Slider::new(slider_pct, 0.0..=100.0)
+                                                    .suffix("%")
+                                                    .fixed_decimals(0),
+                                            );
+                                            let target_pct = *slider_pct;
+                                            let apply_btn = egui::Button::new(
+                                                RichText::new("Apply")
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(Color32::from_rgb(52, 152, 219));
+                                            if ui.add(apply_btn).clicked() {
+                                                self.send_cmd(CollectorCommand::SetFanManualPct {
+                                                    hwmon_path: fan.hwmon_path.clone(),
+                                                    pwm_index: pwm_idx,
+                                                    pwm_max: fan.pwm_max,
+                                                    pct: target_pct,
+                                                });
+                                            }
+                                            if ui.button("Auto").clicked() {
+                                                self.send_cmd(CollectorCommand::SetFanMode {
+                                                    hwmon_path: fan.hwmon_path.clone(),
+                                                    pwm_index: pwm_idx,
+                                                    mode: 2,
+                                                });
+                                            }
+                                            if ui.button("Max").clicked() {
+                                                self.send_cmd(CollectorCommand::SetFanMode {
+                                                    hwmon_path: fan.hwmon_path.clone(),
+                                                    pwm_index: pwm_idx,
+                                                    mode: 0,
+                                                });
+                                            }
+                                        });
+                                    } else {
+                                        // Discrete firmware-level slider:
+                                        // [Quiet -> Balanced -> Performance -> Full Speed (100%)]
+                                        showed_step_slider_note = true;
+                                        let mut steps: Vec<(String, u8, Option<String>)> = Vec::new();
+                                        if let Some(prof) = primary_profile {
+                                            for ch in ordered_profile_choices(&prof.choices) {
+                                                steps.push((
+                                                    format_step_label(&ch).to_string(),
+                                                    2,
+                                                    Some(ch),
+                                                ));
+                                            }
+                                        } else {
+                                            steps.push(("Auto".to_string(), 2, None));
+                                        }
+                                        steps.push(("Full Speed (100%)".to_string(), 0, None));
+
+                                        let max_step = steps.len().saturating_sub(1);
+                                        let hw_step = if fan.pwm_enable == Some(0) {
+                                            max_step
+                                        } else if let Some(prof) = primary_profile {
+                                            steps
+                                                .iter()
+                                                .position(|(_, _, p)| {
+                                                    p.as_deref() == Some(prof.current.as_str())
+                                                })
+                                                .unwrap_or(0)
+                                        } else {
+                                            0
+                                        };
+
+                                        let key = format!("{}:pwm{}", fan.hwmon_path, pwm_idx);
+                                        let entry = self
+                                            .fan_step_sliders
+                                            .entry(key)
+                                            .or_insert((hw_step, hw_step));
+                                        if entry.1 != hw_step {
+                                            *entry = (hw_step, hw_step);
+                                        }
+                                        let selected_step = &mut entry.0;
+                                        *selected_step = (*selected_step).min(max_step);
+                                        let mut pending_cmd: Option<CollectorCommand> = None;
+
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().slider_width = 200.0;
+                                                ui.add(
+                                                    Slider::new(selected_step, 0..=max_step)
+                                                        .show_value(false)
+                                                        .step_by(1.0),
+                                                );
+                                                let (sel_label, sel_mode, sel_prof) =
+                                                    &steps[*selected_step];
+                                                let sel_col = if *sel_mode == 0 {
+                                                    Color32::from_rgb(231, 76, 60)
+                                                } else if let Some(p) = sel_prof {
+                                                    step_color(p)
+                                                } else {
+                                                    Color32::from_rgb(0, 188, 140)
+                                                };
+                                                ui.label(
+                                                    RichText::new(sel_label.as_str())
+                                                        .strong()
+                                                        .color(sel_col),
+                                                );
+
+                                                let dirty = *selected_step != hw_step;
+                                                let apply_btn = if dirty {
+                                                    egui::Button::new(
+                                                        RichText::new("Apply")
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
+                                                    )
+                                                    .fill(Color32::from_rgb(52, 152, 219))
+                                                } else {
+                                                    egui::Button::new("Apply")
+                                                };
+                                                if ui.add_enabled(dirty, apply_btn).clicked() {
+                                                    pending_cmd = Some(
+                                                        CollectorCommand::SetFanProfileAndMode {
+                                                            hwmon_path: fan.hwmon_path.clone(),
+                                                            pwm_index: pwm_idx,
+                                                            mode: *sel_mode,
+                                                            profile_path: sel_prof.as_ref().and_then(
+                                                                |_| {
+                                                                    primary_profile
+                                                                        .map(|p| p.path.clone())
+                                                                },
+                                                            ),
+                                                            profile: sel_prof.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            // Compact tick labels underneath slider
+                                            let ticks = steps
+                                                .iter()
+                                                .map(|(lbl, _, _)| lbl.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join("  →  ");
+                                            ui.label(RichText::new(ticks).small().weak());
+                                        });
+                                        if let Some(cmd) = pending_cmd {
+                                            self.send_cmd(cmd);
+                                        }
+                                    }
+                                } else {
+                                    ui.label(RichText::new("No PWM control exposed").small().weak());
+                                }
+
+                                ui.end_row();
+                            }
+                        });
+
+                    if showed_step_slider_note {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Hardware note: This laptop's EC/BIOS exposes discrete fan levels (no raw 0–255 pwm1 file), so the slider snaps to the supported firmware speed levels.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    }
+                }
+
                 ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Note: Applying a new fan speed requests Linux administrator approval via Polkit (pkexec).",
+                    )
+                    .small()
+                    .weak(),
+                );
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // -----------------------------------------------------------
+                // Section 2: Temperature Sensors
+                // -----------------------------------------------------------
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Temperature Sensors").size(16.0).strong());
+                    ui.add_space(12.0);
+                    ui.label("Filter:");
+                    ui.selectable_value(&mut self.sensor_filter, None, "All");
+                    for cat in [
+                        SensorCategory::Cpu,
+                        SensorCategory::Gpu,
+                        SensorCategory::Storage,
+                        SensorCategory::Motherboard,
+                        SensorCategory::Other,
+                    ] {
+                        ui.selectable_value(&mut self.sensor_filter, Some(cat), cat.label());
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                let sensors: Vec<_> = snap
+                    .sensors
+                    .iter()
+                    .filter(|s| {
+                        self.sensor_filter.is_none() || self.sensor_filter == Some(s.category)
+                    })
+                    .collect();
 
                 if sensors.is_empty() {
                     ui.label(
@@ -973,60 +1336,6 @@ impl TaskManagerApp {
                                         .unwrap_or_else(|| "N/A".to_string()),
                                 );
                                 ui.label(RichText::new(limits).small().monospace());
-                                ui.end_row();
-                            }
-                        });
-                }
-
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // Dedicated Fan Speeds section
-                ui.label(RichText::new("Fan Speeds (RPM)").size(15.0).strong());
-                ui.add_space(4.0);
-
-                if snap.fans.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "No fan RPM sensors exposed via /sys/class/hwmon on this system.",
-                        )
-                        .weak(),
-                    );
-                } else {
-                    Grid::new("fans_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([16.0, 7.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Chip").strong());
-                            ui.label(RichText::new("Fan").strong());
-                            ui.label(RichText::new("Speed").strong());
-                            ui.label(RichText::new("RPM Gauge (0–5000 RPM)").strong());
-                            ui.end_row();
-
-                            for fan in &snap.fans {
-                                let frac = (fan.rpm as f32 / 5000.0).clamp(0.0, 1.0);
-                                let col = if fan.rpm == 0 {
-                                    Color32::from_rgb(149, 165, 166)
-                                } else if fan.rpm >= 4000 {
-                                    Color32::from_rgb(243, 156, 18)
-                                } else {
-                                    Color32::from_rgb(52, 152, 219)
-                                };
-                                ui.label(RichText::new(fan.chip.as_str()).small().monospace().weak());
-                                ui.label(fan.label.as_str());
-                                ui.label(
-                                    RichText::new(format!("{} RPM", fan.rpm))
-                                        .monospace()
-                                        .strong()
-                                        .color(col),
-                                );
-                                ui.add(
-                                    ProgressBar::new(frac)
-                                        .desired_width(200.0)
-                                        .fill(col),
-                                );
                                 ui.end_row();
                             }
                         });
@@ -1150,8 +1459,60 @@ impl eframe::App for TaskManagerApp {
 }
 
 // ---------------------------------------------------------------------------
-// Reusable UI widgets: Summary Card & Real-time Line Chart
+// Reusable UI widgets: GPU Card formatter, Summary Card & Real-time Line Chart
 // ---------------------------------------------------------------------------
+
+fn format_gpu_card(gpu: &GpuMetrics) -> (String, String, f32, Color32) {
+    let val_str = gpu
+        .usage_pct
+        .map(|p| format!("{p:.1}%"))
+        .or_else(|| gpu.temp_c.map(|t| format!("{t:.0}°C")))
+        .or_else(|| gpu.clock_mhz.map(|c| format!("{c} MHz")))
+        .unwrap_or_else(|| "N/A".to_string());
+
+    let mut sub_parts = Vec::new();
+    match (gpu.vram_used_mb, gpu.vram_total_mb) {
+        (Some(u), Some(t)) => sub_parts.push(format!("{u}/{t} MB")),
+        _ => {
+            if let Some(c) = gpu.clock_mhz {
+                if let Some(m) = gpu.max_clock_mhz {
+                    sub_parts.push(format!("{c}/{m} MHz"));
+                } else {
+                    sub_parts.push(format!("{c} MHz"));
+                }
+            }
+        }
+    }
+    if let Some(t) = gpu.temp_c {
+        sub_parts.push(format!("{t:.0}°C"));
+    } else if let Some(w) = gpu.power_w {
+        sub_parts.push(format!("{w:.1}W"));
+    }
+
+    let sub_str = if sub_parts.is_empty() {
+        truncate_str(&gpu.name, 20)
+    } else {
+        sub_parts.join(" | ")
+    };
+
+    let frac = gpu
+        .usage_pct
+        .map(|p| p / 100.0)
+        .or_else(|| match (gpu.clock_mhz, gpu.max_clock_mhz) {
+            (Some(c), Some(m)) if m > 0 => Some(c as f32 / m as f32),
+            _ => None,
+        })
+        .or_else(|| gpu.temp_c.map(|t| t / 105.0))
+        .unwrap_or(0.0);
+
+    let accent = gpu
+        .usage_pct
+        .map(usage_color)
+        .or_else(|| gpu.temp_c.map(temp_color))
+        .unwrap_or(Color32::from_rgb(155, 89, 182));
+
+    (val_str, sub_str, frac, accent)
+}
 
 fn render_card(
     ui: &mut Ui,
@@ -1257,15 +1618,13 @@ fn draw_line_chart(
                             rect.left() + t_x * rect.width(),
                             rect.bottom() - t_y * rect.height(),
                         ));
+                    } else if segment.len() >= 2 {
+                        painter.add(Shape::line(
+                            std::mem::take(&mut segment),
+                            Stroke::new(2.0_f32, *color),
+                        ));
                     } else {
-                        if segment.len() >= 2 {
-                            painter.add(Shape::line(
-                                std::mem::take(&mut segment),
-                                Stroke::new(2.0_f32, *color),
-                            ));
-                        } else {
-                            segment.clear();
-                        }
+                        segment.clear();
                     }
                 }
                 if segment.len() >= 2 {
@@ -1285,6 +1644,41 @@ fn draw_line_chart(
                 );
             }
         });
+}
+
+fn ordered_profile_choices(choices: &[String]) -> Vec<String> {
+    let rank = |s: &str| match s {
+        "low-power" => 0,
+        "quiet" => 1,
+        "cool" => 2,
+        "balanced" => 3,
+        "balanced-performance" => 4,
+        "performance" => 5,
+        _ => 6,
+    };
+    let mut out = choices.to_vec();
+    out.sort_by_key(|s| rank(s.as_str()));
+    out
+}
+
+fn format_step_label(profile: &str) -> &str {
+    match profile {
+        "quiet" => "Quiet (Low)",
+        "low-power" => "Low Power",
+        "balanced" => "Balanced (Med)",
+        "balanced-performance" => "Balanced+",
+        "performance" => "Performance (High)",
+        other => other,
+    }
+}
+
+fn step_color(profile: &str) -> Color32 {
+    match profile {
+        "quiet" | "low-power" => Color32::from_rgb(0, 188, 140),
+        "balanced" => Color32::from_rgb(52, 152, 219),
+        "performance" | "balanced-performance" => Color32::from_rgb(243, 156, 18),
+        _ => Color32::from_rgb(155, 89, 182),
+    }
 }
 
 fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
