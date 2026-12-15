@@ -286,8 +286,14 @@ class TaskManagerIndicator extends PanelMenu.Button {
         header.add_child(this._statusHeader);
         root.add_child(header);
 
+        const makeEqualRow = () => {
+            const row = new St.BoxLayout({style_class: 'tm-row', x_expand: true});
+            row.layout_manager.homogeneous = true;
+            return row;
+        };
+
         // Row 1: CPU & RAM
-        const row1 = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
+        const row1 = makeEqualRow();
         this._cpuTile = createTile('CPU', '#00bc8c');
         this._ramTile = createTile('RAM', '#3498db');
         row1.add_child(this._cpuTile.box);
@@ -295,7 +301,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         root.add_child(row1);
 
         // Row 2: GPU 1 (NVIDIA) & GPU 2 (Intel/AMD)
-        const row2 = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
+        const row2 = makeEqualRow();
         this._gpu1Tile = createTile('GPU 1 · NVIDIA', '#9b59b6');
         this._gpu2Tile = createTile('GPU 2 · Intel', '#00b4d8');
         row2.add_child(this._gpu1Tile.box);
@@ -303,7 +309,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         root.add_child(row2);
 
         // Row 3: Storage / ROM & Battery
-        const row3 = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
+        const row3 = makeEqualRow();
         this._diskTile = createTile('Storage / ROM', '#f39c18');
         this._batTile = createTile('Battery', '#00bc8c');
         row3.add_child(this._diskTile.box);
@@ -383,7 +389,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         root.add_child(fanBox);
 
         // Action Buttons Row
-        const btnRow = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
+        const btnRow = makeEqualRow();
 
         const panelBtn = new St.Button({
             label: 'Control Panel',
