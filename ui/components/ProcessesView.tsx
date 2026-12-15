@@ -115,7 +115,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
       <div className="glass-tile rounded-2xl flex-1 min-h-0 overflow-hidden flex flex-col">
         <div className="overflow-y-auto flex-1">
           <table className="w-full text-left border-collapse">
-            <thead className="sticky top-0 z-10 bg-slate-900/90 backdrop-blur-md text-[11px] uppercase tracking-wider opacity-75 border-b border-white/10">
+            <thead className="sticky top-0 z-10 bg-slate-100/95 dark:bg-slate-900/90 backdrop-blur-md text-[11px] uppercase tracking-wider opacity-85 border-b border-slate-900/10 dark:border-white/10">
               <tr>
                 {(
                   [
@@ -141,7 +141,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/[0.045] text-xs">
+            <tbody className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.045] text-xs">
               {filtered.slice(0, 400).map((p) => {
                 const isSelected = p.pid === selectedPid;
                 const ioRate = p.disk_read_bps + p.disk_write_bps;
@@ -155,7 +155,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                     className={`cursor-pointer transition-colors ${
                       isSelected
                         ? "bg-sky-500/20"
-                        : "hover:bg-white/[0.05]"
+                        : "hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05]"
                     }`}
                   >
                     <td className="py-1.5 px-3 font-mono text-[11.5px] opacity-70 tabular-nums">
@@ -206,7 +206,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                   <>
                     <button
                       onClick={() => setConfirmAction(null)}
-                      className="px-3 py-1 rounded-xl text-xs glass-subtle hover:bg-white/10 transition"
+                      className="px-3 py-1 rounded-xl text-xs glass-subtle hover:bg-slate-900/10 dark:hover:bg-white/10 transition"
                     >
                       Cancel
                     </button>
@@ -230,13 +230,13 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                   <>
                     <button
                       onClick={() => setConfirmAction({ pid: selectedProc.pid, kind: "term" })}
-                      className="px-3 py-1 rounded-xl text-xs font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 transition flex items-center gap-1"
+                      className="px-3 py-1 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30 transition flex items-center gap-1"
                     >
                       <OctagonX className="w-3.5 h-3.5" /> End Task
                     </button>
                     <button
                       onClick={() => setConfirmAction({ pid: selectedProc.pid, kind: "kill" })}
-                      className="px-3 py-1 rounded-xl text-xs font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 transition flex items-center gap-1"
+                      className="px-3 py-1 rounded-xl text-xs font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-500/30 transition flex items-center gap-1"
                     >
                       <Skull className="w-3.5 h-3.5" /> Force Kill
                     </button>

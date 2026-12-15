@@ -128,7 +128,7 @@ export const SensorsView: React.FC<SensorsViewProps> = ({
                       {s.temp_c.toFixed(1)}°C
                     </div>
                   </div>
-                  <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div className="h-1.5 rounded-full bg-slate-900/10 dark:bg-white/10 overflow-hidden">
                     <div
                       className="h-full rounded-full transition-all duration-300"
                       style={{ width: `${pct}%`, backgroundColor: col }}

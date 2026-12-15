@@ -82,7 +82,7 @@ export const SparkChart: React.FC<SparkChartProps> = ({
         </div>
       </div>
 
-      <div className="relative rounded-xl overflow-hidden bg-black/20 dark:bg-black/30 border border-white/[0.06]">
+      <div className="relative rounded-xl overflow-hidden bg-slate-900/[0.04] dark:bg-black/30 border border-slate-900/10 dark:border-white/[0.06]">
         <svg viewBox={`0 0 ${viewW} ${viewH}`} className="w-full block" style={{ height }}>
           <defs>
             {rendered.map((r) => (

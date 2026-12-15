@@ -109,7 +109,7 @@
   border-radius: 9999px;
   background: #ffffff;
   box-shadow:
-    -400px 0 0 388px var(--slider-fill, #38bdf8),
+    -2400px 0 0 2388px var(--slider-fill, #38bdf8),
     0 2px 8px rgba(0, 0, 0, 0.38);
   border: 1px solid rgba(0, 0, 0, 0.1);
   cursor: grab;

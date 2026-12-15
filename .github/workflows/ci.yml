@@ -39,7 +39,7 @@ jobs:
 
       - name: Install frontend dependencies & build UI
         run: |
-          npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
           npm run build
 
       - name: Run Rust backend tests

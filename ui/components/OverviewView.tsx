@@ -167,7 +167,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snap }) => {
       <div className="grid grid-cols-2 gap-3.5">
         <SparkChart
           title="CPU Utilization"
-          subtitle={`${snap.cpu_model} · ${snap.cpu_freq_mhz} / ${snap.cpu_max_freq_mhz} MHz`}
+          subtitle={
+            snap.cpu_freq_mhz > 0
+              ? `${snap.cpu_model} · ${snap.cpu_freq_mhz} / ${snap.cpu_max_freq_mhz} MHz`
+              : snap.cpu_model
+          }
           series={[{ name: "CPU", data: snap.history.cpu_pct, color: "#34d399" }]}
           maxVal={100}
           unit="%"
@@ -301,7 +305,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snap }) => {
                       {pct.toFixed(1)}%
                     </span>
                   </div>
-                  <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div className="h-1.5 rounded-full bg-slate-900/10 dark:bg-white/10 overflow-hidden">
                     <div
                       className="h-full rounded-full transition-all duration-300"
                       style={{ width: `${Math.min(100, pct)}%`, backgroundColor: col }}

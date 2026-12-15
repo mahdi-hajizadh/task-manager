@@ -100,7 +100,7 @@ export const ControlCenterView: React.FC<ControlCenterViewProps> = ({
               snap.gpus.length >= 2 ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)",
           }}
         >
-          {snap.gpus.slice(0, 2).map((gpu, idx) => {
+          {snap.gpus.map((gpu, idx) => {
             const pct =
               gpu.usage_pct ??
               (gpu.clock_mhz && gpu.max_clock_mhz
@@ -185,7 +185,7 @@ export const ControlCenterView: React.FC<ControlCenterViewProps> = ({
             <span>Disk {snap.root_disk_pct.toFixed(0)}% full</span>
             {snap.storage_temp_c !== null && <span>{snap.storage_temp_c.toFixed(0)}°C</span>}
           </div>
-          <div className="h-1.5 rounded-full bg-white/10 overflow-hidden mt-0.5">
+          <div className="h-1.5 rounded-full bg-slate-900/10 dark:bg-white/10 overflow-hidden mt-0.5">
             <div
               className="h-full rounded-full transition-all duration-300"
               style={{
@@ -225,7 +225,7 @@ export const ControlCenterView: React.FC<ControlCenterViewProps> = ({
               ? `${snap.battery.status}${snap.battery.power_w ? ` · ${snap.battery.power_w.toFixed(1)}W` : ""}`
               : "Live throughput"}
           </div>
-          <div className="h-1.5 rounded-full bg-white/10 overflow-hidden mt-0.5">
+          <div className="h-1.5 rounded-full bg-slate-900/10 dark:bg-white/10 overflow-hidden mt-0.5">
             <div
               className="h-full rounded-full bg-emerald-400 transition-all duration-300"
               style={{
@@ -258,12 +258,12 @@ export const ControlCenterView: React.FC<ControlCenterViewProps> = ({
             {snap.processes.length} active
           </span>
         </div>
-        <div className="flex flex-col divide-y divide-white/[0.06]">
+        <div className="flex flex-col divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
           {topProcs.map((p) => (
             <button
               key={p.pid}
               onClick={() => onInspectProcess(p.pid)}
-              className="py-1.5 px-1.5 -mx-1.5 rounded-lg flex items-center justify-between gap-2 text-left hover:bg-white/[0.07] transition"
+              className="py-1.5 px-1.5 -mx-1.5 rounded-lg flex items-center justify-between gap-2 text-left hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.07] transition"
             >
               <span className="text-xs truncate flex-1 font-medium">{p.name}</span>
               <span className="text-[11px] font-mono tabular-nums opacity-60">

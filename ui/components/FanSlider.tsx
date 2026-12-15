@@ -59,7 +59,9 @@ export const FanSlider: React.FC<FanSliderProps> = ({
 
   const [selectedStep, setSelectedStep] = useState<number>(hwStep);
   const [lastHwStep, setLastHwStep] = useState<number>(hwStep);
-  const [manualPct, setManualPct] = useState<number>(Math.round(fan?.pwm_pct ?? 50));
+  const hwManualPct = fan?.pwm_pct !== null && fan?.pwm_pct !== undefined ? Math.round(fan.pwm_pct) : null;
+  const [manualPct, setManualPct] = useState<number>(hwManualPct ?? 50);
+  const [lastHwManualPct, setLastHwManualPct] = useState<number | null>(hwManualPct);
 
   useEffect(() => {
     if (hwStep !== lastHwStep) {
@@ -68,20 +70,30 @@ export const FanSlider: React.FC<FanSliderProps> = ({
     }
   }, [hwStep, lastHwStep]);
 
+  useEffect(() => {
+    if (hwManualPct !== null && hwManualPct !== lastHwManualPct) {
+      setManualPct(hwManualPct);
+      setLastHwManualPct(hwManualPct);
+    }
+  }, [hwManualPct, lastHwManualPct]);
+
   if (!fan && !profile) return null;
 
+  const isReadOnly = !hasManualPwm && steps.length === 0;
   const currentStep = steps[Math.min(selectedStep, maxStep)] ?? {
-    id: "balanced",
+    id: "auto",
     mode: 2,
     profile: null,
   };
-  const accent = hasManualPwm
-    ? manualPct >= 85
-      ? "#fb7185"
-      : manualPct >= 60
-        ? "#f59e0b"
-        : "#38bdf8"
-    : stepAccentColor(currentStep.id);
+  const accent = isReadOnly
+    ? "#38bdf8"
+    : hasManualPwm
+      ? manualPct >= 85
+        ? "#fb7185"
+        : manualPct >= 60
+          ? "#f59e0b"
+          : "#38bdf8"
+      : stepAccentColor(currentStep.id);
 
   const rpmSpinSpeed =
     fan && fan.rpm > 0 ? Math.max(0.28, 2.2 - (fan.rpm / 6000) * 1.9) : 0;
@@ -108,9 +120,11 @@ export const FanSlider: React.FC<FanSliderProps> = ({
               {fan ? `${fan.label} · ${fan.chip}` : `Fan Control (${profile?.name})`}
             </div>
             <div className="text-[10.5px] opacity-55">
-              {hasManualPwm
-                ? "Direct PWM 0–100% Control"
-                : "Firmware Thermal Curve & Full Speed"}
+              {isReadOnly
+                ? "RPM Sensor Only (Firmware Controlled)"
+                : hasManualPwm
+                  ? "Direct PWM 0–100% Control"
+                  : "Firmware Thermal Curve & Full Speed"}
             </div>
           </div>
         </div>
@@ -122,12 +136,27 @@ export const FanSlider: React.FC<FanSliderProps> = ({
             </div>
           )}
           <div className="text-[10px] opacity-60">
-            Active: <span className="font-semibold">{stepDisplayLabel(steps[hwStep]?.id ?? "auto")}</span>
+            {isReadOnly ? (
+              <span>Read-only</span>
+            ) : (
+              <>
+                Active:{" "}
+                <span className="font-semibold">
+                  {hasManualPwm
+                    ? fan?.pwm_enable === 0
+                      ? "Full 100%"
+                      : fan?.pwm_enable === 1
+                        ? `Manual ${hwManualPct ?? manualPct}%`
+                        : "Auto"
+                    : stepDisplayLabel(steps[hwStep]?.id ?? "auto")}
+                </span>
+              </>
+            )}
           </div>
         </div>
       </div>
 
-      {hasManualPwm && fan && fan.pwm_index !== null ? (
+      {isReadOnly ? null : hasManualPwm && fan && fan.pwm_index !== null ? (
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-2.5">
             <input
@@ -155,13 +184,13 @@ export const FanSlider: React.FC<FanSliderProps> = ({
             </button>
             <button
               onClick={() => onSetMode(fan.hwmon_path, fan.pwm_index!, 2)}
-              className="px-3 py-1.5 rounded-xl text-xs font-medium glass-subtle hover:bg-white/10 transition"
+              className="px-3 py-1.5 rounded-xl text-xs font-medium glass-subtle hover:bg-slate-900/10 dark:hover:bg-white/10 transition"
             >
               Auto
             </button>
             <button
               onClick={() => onSetMode(fan.hwmon_path, fan.pwm_index!, 0)}
-              className="px-3 py-1.5 rounded-xl text-xs font-medium glass-subtle hover:bg-rose-500/20 text-rose-400 transition"
+              className="px-3 py-1.5 rounded-xl text-xs font-medium glass-subtle hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 transition"
             >
               Full 100%
             </button>
@@ -217,8 +246,8 @@ export const FanSlider: React.FC<FanSliderProps> = ({
                   onClick={() => setSelectedStep(idx)}
                   className={`py-1 px-1.5 rounded-lg text-[10.5px] font-medium transition truncate border ${
                     isSelected
-                      ? "text-white font-semibold"
-                      : "glass-subtle opacity-65 hover:opacity-100 border-transparent"
+                      ? "font-semibold"
+                      : "glass-subtle opacity-70 hover:opacity-100 border-transparent"
                   }`}
                   style={
                     isSelected

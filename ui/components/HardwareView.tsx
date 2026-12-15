@@ -56,7 +56,7 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ texts }) => {
 
         <button
           onClick={handleCopy}
-          className="px-3 py-1.5 rounded-xl text-xs font-medium glass-subtle hover:bg-white/10 transition flex items-center gap-1.5"
+          className="px-3 py-1.5 rounded-xl text-xs font-medium glass-subtle hover:bg-slate-900/10 dark:hover:bg-white/10 transition flex items-center gap-1.5"
         >
           {copied ? (
             <>

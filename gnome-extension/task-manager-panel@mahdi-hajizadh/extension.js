@@ -135,7 +135,8 @@ function createTile(title, accentHex) {
             valLabel.set_text(valText);
             subLabel.set_text(subText);
             const clamped = Math.max(0, Math.min(1, Number.isFinite(frac) ? frac : 0));
-            const widthPx = Math.round(clamped * 142);
+            const trackW = barBg.width > 10 ? barBg.width : 142;
+            const widthPx = Math.round(clamped * trackW);
             barFill.set_style(`background-color: ${colorHex}; width: ${widthPx}px;`);
             titleLabel.set_style(`color: ${colorHex};`);
         },
@@ -147,12 +148,16 @@ class TaskManagerIndicator extends PanelMenu.Button {
     _init(extensionPath) {
         super._init(0.0, 'System Task Manager');
         this._extensionPath = extensionPath;
+        this._destroyed = false;
+        this._cancellable = new Gio.Cancellable();
         this._timerId = null;
+        this._warmTimerId = null;
         this._prevCpu = null;
         this._prevRc6 = null;
         this._prevDisk = null;
         this._prevSampleMs = 0;
-        this._nvidiaData = null;
+        this._nvidiaAvailable = GLib.find_program_in_path('nvidia-smi') !== null
+            && this._hasNvidiaPciDevice();
         this._nvidiaPending = false;
         this._fanSteps = ['quiet', 'balanced', 'performance', 'full'];
         this._selectedFanIdx = 1;
@@ -179,7 +184,17 @@ class TaskManagerIndicator extends PanelMenu.Button {
 
         this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (isOpen) {
+                const needsWarmup = this._prevCpu === null;
                 this._refreshAll();
+                if (needsWarmup) {
+                    this._stopWarmTimer();
+                    this._warmTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+                        this._warmTimerId = null;
+                        if (!this._destroyed && this.menu.isOpen)
+                            this._refreshAll();
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
                 this._startTimer();
             } else {
                 this._stopTimer();
@@ -369,7 +384,9 @@ class TaskManagerIndicator extends PanelMenu.Button {
                 [bin, '--set-fan', level],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
             );
-            proc.communicate_utf8_async(null, null, (p, res) => {
+            proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
+                if (this._destroyed)
+                    return;
                 try {
                     const [, stdout, stderr] = p.communicate_utf8_finish(res);
                     if (p.get_successful())
@@ -377,9 +394,11 @@ class TaskManagerIndicator extends PanelMenu.Button {
                     else
                         this._statusHeader.set_text(stderr.trim() || 'Cancelled');
                 } catch {
-                    this._statusHeader.set_text('Error');
+                    if (!this._destroyed)
+                        this._statusHeader.set_text('Error');
                 }
-                this._refreshFanAndProfile();
+                if (!this._destroyed)
+                    this._refreshFanAndProfile();
             });
         } catch (e) {
             this._statusHeader.set_text('App not found');
@@ -402,7 +421,15 @@ class TaskManagerIndicator extends PanelMenu.Button {
         });
     }
 
+    _stopWarmTimer() {
+        if (this._warmTimerId !== null) {
+            GLib.Source.remove(this._warmTimerId);
+            this._warmTimerId = null;
+        }
+    }
+
     _stopTimer() {
+        this._stopWarmTimer();
         if (this._timerId !== null) {
             GLib.Source.remove(this._timerId);
             this._timerId = null;
@@ -447,14 +474,16 @@ class TaskManagerIndicator extends PanelMenu.Button {
                         storageTemp = t;
                 }
             }
-            if (fanRpm === null) {
-                const rawFan = readTextFile(`${base}/fan1_input`);
-                if (rawFan !== null) {
-                    fanRpm = parseInt(rawFan, 10);
-                    const rawEn = readTextFile(`${base}/pwm1_enable`);
-                    if (rawEn !== null)
-                        pwmEnable = parseInt(rawEn, 10);
-                }
+            const rawFan = readTextFile(`${base}/fan1_input`);
+            if (fanRpm === null && rawFan !== null) {
+                fanRpm = parseInt(rawFan, 10);
+                const rawEn = readTextFile(`${base}/pwm1_enable`);
+                if (rawEn !== null)
+                    pwmEnable = parseInt(rawEn, 10);
+            } else if (pwmEnable === null) {
+                const rawEn = readTextFile(`${base}/pwm1_enable`);
+                if (rawEn !== null)
+                    pwmEnable = parseInt(rawEn, 10);
             }
         }
 
@@ -511,7 +540,22 @@ class TaskManagerIndicator extends PanelMenu.Button {
         );
     }
 
+    _hasNvidiaPciDevice() {
+        for (const entry of listDir('/sys/class/drm')) {
+            if (!/^card\d+$/.test(entry))
+                continue;
+            const vendor = (readTextFile(`/sys/class/drm/${entry}/device/vendor`) || '').toLowerCase();
+            if (vendor === '0x10de')
+                return true;
+        }
+        return false;
+    }
+
     _refreshNvidiaAsync() {
+        if (!this._nvidiaAvailable) {
+            this._gpu1Tile.box.visible = false;
+            return;
+        }
         if (this._nvidiaPending)
             return;
         this._nvidiaPending = true;
@@ -524,14 +568,17 @@ class TaskManagerIndicator extends PanelMenu.Button {
                 ],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
             );
-            proc.communicate_utf8_async(null, null, (p, res) => {
+            proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
                 this._nvidiaPending = false;
+                if (this._destroyed)
+                    return;
                 try {
                     const [, stdout] = p.communicate_utf8_finish(res);
                     if (p.get_successful() && stdout) {
                         const line = stdout.trim().split('\n')[0];
                         const [u, t, mu, mt] = line.split(',').map(s => parseFloat(s.trim()));
                         if (Number.isFinite(u)) {
+                            this._gpu1Tile.box.visible = true;
                             const tempStr = Number.isFinite(t) ? `${t.toFixed(0)}°C` : 'N/A';
                             const vramStr = (Number.isFinite(mu) && Number.isFinite(mt))
                                 ? `${Math.round(mu)}/${Math.round(mt)} MB`
@@ -542,15 +589,19 @@ class TaskManagerIndicator extends PanelMenu.Button {
                                 u / 100,
                                 usageColorHex(u)
                             );
+                            return;
                         }
                     }
+                    this._gpu1Tile.update('N/A', 'GPU sleeping', 0, '#9b59b6');
                 } catch {
-                    // nvidia-smi unavailable
+                    if (!this._destroyed)
+                        this._gpu1Tile.update('N/A', 'Unavailable', 0, '#9b59b6');
                 }
             });
         } catch {
             this._nvidiaPending = false;
-            this._gpu1Tile.update('N/A', 'No NVIDIA GPU', 0, '#9b59b6');
+            this._nvidiaAvailable = false;
+            this._gpu1Tile.box.visible = false;
         }
     }
 
@@ -596,7 +647,10 @@ class TaskManagerIndicator extends PanelMenu.Button {
             if (maxFreq !== null)
                 maxClock = parseInt(maxFreq, 10);
 
-            this._gpu2Tile.titleLabel.set_text(`GPU 2 · ${vendorName}`);
+            this._gpu2Tile.box.visible = true;
+            this._gpu2Tile.titleLabel.set_text(
+                this._nvidiaAvailable ? `GPU 2 · ${vendorName}` : `GPU · ${vendorName}`
+            );
             const valText = usage !== null ? `${usage.toFixed(0)}%` : (clock !== null ? `${clock} MHz` : 'N/A');
             const subText = (clock !== null && maxClock !== null)
                 ? `${clock} / ${maxClock} MHz`
@@ -606,8 +660,15 @@ class TaskManagerIndicator extends PanelMenu.Button {
             found = true;
             break;
         }
-        if (!found)
-            this._gpu2Tile.update('N/A', 'Single GPU', 0, '#7f8c8d');
+        if (!found) {
+            if (this._nvidiaAvailable) {
+                this._gpu2Tile.box.visible = false;
+            } else {
+                this._gpu2Tile.box.visible = true;
+                this._gpu2Tile.titleLabel.set_text('GPU');
+                this._gpu2Tile.update('N/A', 'No GPU detected', 0, '#7f8c8d');
+            }
+        }
     }
 
     _refreshDisk(dtSecs, storageTemp) {
@@ -731,6 +792,8 @@ class TaskManagerIndicator extends PanelMenu.Button {
     }
 
     destroy() {
+        this._destroyed = true;
+        this._cancellable.cancel();
         this._stopTimer();
         super.destroy();
     }

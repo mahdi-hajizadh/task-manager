@@ -1,5 +1,6 @@
 use std::env;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,13 +48,14 @@ impl CollectorHandle {
     }
 }
 
-pub fn spawn_collector(app_handle: AppHandle) -> CollectorHandle {
+pub fn spawn_collector(app_handle: AppHandle, start_hidden: bool) -> CollectorHandle {
     let snapshot = Arc::new(Mutex::new(Arc::new(SystemSnapshot::default())));
     let snapshot_bg = Arc::clone(&snapshot);
     let (tx, rx) = mpsc::channel::<CollectorCommand>();
+    let tx_bg = tx.clone();
 
     thread::spawn(move || {
-        collector_loop(snapshot_bg, rx, app_handle);
+        collector_loop(snapshot_bg, rx, tx_bg, app_handle, start_hidden);
     });
 
     CollectorHandle {
@@ -88,12 +90,17 @@ struct CollectorState {
     history: MetricHistory,
     interval: Duration,
     paused: bool,
+    window_hidden: bool,
     force_refresh_once: bool,
+    status_dirty: bool,
     action_msg: Option<(String, Instant)>,
+
+    tx: Sender<CollectorCommand>,
+    fan_op_in_flight: Arc<AtomicBool>,
 }
 
 impl CollectorState {
-    fn new() -> Self {
+    fn new(tx: Sender<CollectorCommand>, start_hidden: bool) -> Self {
         let mut sys = System::new_all();
         sys.refresh_cpu_all();
         sys.refresh_memory();
@@ -141,13 +148,41 @@ impl CollectorState {
             history: MetricHistory::default(),
             interval: Duration::from_secs(2),
             paused: false,
-            force_refresh_once: false,
+            window_hidden: start_hidden,
+            force_refresh_once: !start_hidden,
+            status_dirty: false,
             action_msg: None,
+            tx,
+            fan_op_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn set_action_msg(&mut self, msg: String) {
         self.action_msg = Some((msg, Instant::now()));
+        self.status_dirty = true;
+    }
+
+    fn spawn_fan_worker(&mut self, task: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        if self
+            .fan_op_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.set_action_msg("A fan speed change is already in progress...".to_string());
+            return;
+        }
+
+        self.set_action_msg("Applying fan settings (waiting for authorization)...".to_string());
+        let tx = self.tx.clone();
+        let in_flight = Arc::clone(&self.fan_op_in_flight);
+        thread::spawn(move || {
+            let msg = match task() {
+                Ok(ok) => ok,
+                Err(err) => err,
+            };
+            in_flight.store(false, Ordering::SeqCst);
+            let _ = tx.send(CollectorCommand::FanActionCompleted(msg));
+        });
     }
 
     fn active_action_msg(&mut self) -> Option<String> {
@@ -402,13 +437,7 @@ impl CollectorState {
                 pwm_index,
                 mode,
             } => {
-                let msg = match set_fan_mode(&hwmon_path, pwm_index, mode) {
-                    Ok(ok) => ok,
-                    Err(err) => err,
-                };
-                self.set_action_msg(msg);
-                self.reset_rate_baselines();
-                self.force_refresh_once = true;
+                self.spawn_fan_worker(move || set_fan_mode(&hwmon_path, pwm_index, mode));
             }
             CollectorCommand::SetFanProfileAndMode {
                 hwmon_path,
@@ -417,19 +446,15 @@ impl CollectorState {
                 profile_path,
                 profile,
             } => {
-                let msg = match set_fan_profile_and_mode(
-                    &hwmon_path,
-                    pwm_index,
-                    mode,
-                    profile_path.as_deref(),
-                    profile.as_deref(),
-                ) {
-                    Ok(ok) => ok,
-                    Err(err) => err,
-                };
-                self.set_action_msg(msg);
-                self.reset_rate_baselines();
-                self.force_refresh_once = true;
+                self.spawn_fan_worker(move || {
+                    set_fan_profile_and_mode(
+                        &hwmon_path,
+                        pwm_index,
+                        mode,
+                        profile_path.as_deref(),
+                        profile.as_deref(),
+                    )
+                });
             }
             CollectorCommand::SetFanManualPct {
                 hwmon_path,
@@ -437,22 +462,18 @@ impl CollectorState {
                 pwm_max,
                 pct,
             } => {
-                let msg = match set_fan_manual_pct(&hwmon_path, pwm_index, pwm_max, pct) {
-                    Ok(ok) => ok,
-                    Err(err) => err,
-                };
-                self.set_action_msg(msg);
-                self.reset_rate_baselines();
-                self.force_refresh_once = true;
+                self.spawn_fan_worker(move || {
+                    set_fan_manual_pct(&hwmon_path, pwm_index, pwm_max, pct)
+                });
             }
             CollectorCommand::SetThermalProfile { path, profile } => {
-                let msg = match set_thermal_profile(&path, &profile) {
-                    Ok(ok) => ok,
-                    Err(err) => err,
-                };
+                self.spawn_fan_worker(move || set_thermal_profile(&path, &profile));
+            }
+            CollectorCommand::FanActionCompleted(msg) => {
                 self.set_action_msg(msg);
-                self.reset_rate_baselines();
-                self.force_refresh_once = true;
+                if !self.window_hidden {
+                    self.force_refresh_once = true;
+                }
             }
             CollectorCommand::SetInterval(dur) => {
                 self.interval = dur;
@@ -463,6 +484,15 @@ impl CollectorState {
                 }
                 self.paused = p;
             }
+            CollectorCommand::SetWindowHidden(hidden) => {
+                if self.window_hidden && !hidden {
+                    self.window_hidden = false;
+                    self.reset_rate_baselines();
+                    self.force_refresh_once = true;
+                } else {
+                    self.window_hidden = hidden;
+                }
+            }
         }
     }
 }
@@ -470,31 +500,44 @@ impl CollectorState {
 fn collector_loop(
     snapshot_lock: Arc<Mutex<Arc<SystemSnapshot>>>,
     rx: Receiver<CollectorCommand>,
+    tx: Sender<CollectorCommand>,
     app_handle: AppHandle,
+    start_hidden: bool,
 ) {
-    let mut state = CollectorState::new();
-    thread::sleep(Duration::from_millis(250));
+    let mut state = CollectorState::new(tx, start_hidden);
+    if !start_hidden {
+        thread::sleep(Duration::from_millis(250));
+    }
 
     loop {
-        if !state.paused || state.force_refresh_once {
-            let push_history = !state.paused;
-            state.force_refresh_once = false;
-            let new_snapshot = Arc::new(state.sample(push_history));
-            if let Ok(mut guard) = snapshot_lock.lock() {
-                *guard = Arc::clone(&new_snapshot);
-            }
-            let _ = app_handle.emit("telemetry-update", new_snapshot.as_ref());
-        } else if state.action_msg.is_some() && state.active_action_msg().is_none() {
-            if let Ok(mut guard) = snapshot_lock.lock() {
-                let mut updated = (**guard).clone();
-                updated.last_action_msg = None;
-                let arc = Arc::new(updated);
-                *guard = Arc::clone(&arc);
-                let _ = app_handle.emit("telemetry-update", arc.as_ref());
+        if !state.window_hidden {
+            if !state.paused || state.force_refresh_once {
+                let push_history = !state.paused;
+                state.force_refresh_once = false;
+                state.status_dirty = false;
+                let new_snapshot = Arc::new(state.sample(push_history));
+                if let Ok(mut guard) = snapshot_lock.lock() {
+                    *guard = Arc::clone(&new_snapshot);
+                }
+                let _ = app_handle.emit("telemetry-update", new_snapshot.as_ref());
+            } else if state.status_dirty
+                || (state.action_msg.is_some() && state.active_action_msg().is_none())
+            {
+                state.status_dirty = false;
+                let active_msg = state.active_action_msg();
+                if let Ok(mut guard) = snapshot_lock.lock() {
+                    let mut updated = (**guard).clone();
+                    updated.last_action_msg = active_msg;
+                    let arc = Arc::new(updated);
+                    *guard = Arc::clone(&arc);
+                    let _ = app_handle.emit("telemetry-update", arc.as_ref());
+                }
             }
         }
 
-        let wait_time = if state.paused {
+        let wait_time = if state.window_hidden {
+            Duration::from_secs(2)
+        } else if state.paused {
             Duration::from_millis(250)
         } else {
             state.interval

@@ -11,6 +11,20 @@ EXT_DST="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+if ! command -v npm >/dev/null 2>&1; then
+    echo "Error: npm (Node.js 20+) is required. Install Node.js first." >&2
+    exit 1
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Error: cargo (Rust toolchain) is required. Install Rust via https://rustup.rs/." >&2
+    exit 1
+fi
+
+if [ ! -d "$SCRIPT_DIR/node_modules" ]; then
+    echo "==> Installing frontend dependencies..."
+    (cd "$SCRIPT_DIR" && npm ci --legacy-peer-deps)
+fi
+
 echo "==> Building React/Tailwind UI & Tauri v2 release binary + .deb package..."
 (cd "$SCRIPT_DIR" && npm run build && npx tauri build --bundles deb)
 

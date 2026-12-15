@@ -2,12 +2,22 @@ pub mod collector;
 pub mod hardware;
 pub mod models;
 
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use sysinfo::Components;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, LogicalSize, Manager, Size, State};
+use tauri::{Emitter, LogicalSize, Manager, RunEvent, Size, State};
 
 use collector::{spawn_collector, CollectorHandle};
 use hardware::{
@@ -16,6 +26,104 @@ use hardware::{
 use models::{CollectorCommand, SystemSnapshot};
 
 pub struct InitialMode(pub String);
+
+// ---------------------------------------------------------------------------
+// Single-instance Unix domain socket (Linux)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn instance_socket_path() -> PathBuf {
+    if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = runtime_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("rust-task-manager.sock");
+        }
+    }
+    let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    PathBuf::from(format!("/tmp/rust-task-manager-{uid}.sock"))
+}
+
+#[cfg(unix)]
+fn try_activate_existing_instance(start_panel: bool, start_hidden_tray: bool) -> bool {
+    let path = instance_socket_path();
+    let Ok(mut stream) = UnixStream::connect(&path) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let msg = if start_hidden_tray {
+        "noop\n"
+    } else if start_panel {
+        "control-center\n"
+    } else {
+        "full\n"
+    };
+    stream.write_all(msg.as_bytes()).is_ok()
+}
+
+#[cfg(not(unix))]
+fn try_activate_existing_instance(_start_panel: bool, _start_hidden_tray: bool) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn start_instance_listener(app: tauri::AppHandle) -> Option<PathBuf> {
+    let path = instance_socket_path();
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).ok()?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                match line.trim() {
+                    "control-center" => show_window_in_mode(&app, "control-center"),
+                    "full" => show_window_in_mode(&app, "full"),
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    Some(path)
+}
+
+#[cfg(not(unix))]
+fn start_instance_listener(_app: tauri::AppHandle) -> Option<PathBuf> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Profile ordering & labels for dynamic tray menu
+// ---------------------------------------------------------------------------
+
+fn ordered_profile_choices(choices: &[String]) -> Vec<String> {
+    let mut list = choices.to_vec();
+    list.sort_by_key(|c| match c.as_str() {
+        "low-power" => 0,
+        "quiet" => 1,
+        "cool" => 2,
+        "balanced" => 3,
+        "balanced-performance" => 4,
+        "performance" => 5,
+        _ => 6,
+    });
+    list
+}
+
+fn format_profile_label(profile: &str) -> String {
+    match profile {
+        "quiet" => "Quiet".to_string(),
+        "low-power" => "Low Power".to_string(),
+        "cool" => "Cool".to_string(),
+        "balanced" => "Balanced".to_string(),
+        "balanced-performance" => "Balanced Performance".to_string(),
+        "performance" => "Performance".to_string(),
+        other => other.to_string(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tauri IPC commands called by the React macOS UI
@@ -116,6 +224,18 @@ fn set_thermal_profile_cmd(
 }
 
 #[tauri::command]
+fn hide_to_tray(
+    app: tauri::AppHandle,
+    collector: State<'_, CollectorHandle>,
+) -> Result<(), String> {
+    let _ = collector.send(CollectorCommand::SetWindowHidden(true));
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
@@ -168,7 +288,81 @@ pub fn run_set_fan_cli(level: &str) -> Result<String, String> {
     }
 }
 
+fn dispatch_tray_fan_action(app: &tauri::AppHandle, level: &str) {
+    let collector = app.state::<CollectorHandle>();
+    let snap = collector.current();
+    let fan = snap.fans.iter().find(|f| f.pwm_index.is_some()).cloned().or_else(|| {
+        let components = Components::new_with_refreshed_list();
+        let (_, fans) = collect_sensors_and_fans(&components, &[]);
+        fans.into_iter().find(|f| f.pwm_index.is_some())
+    });
+    let profile = snap
+        .thermal_profiles
+        .first()
+        .cloned()
+        .or_else(|| read_thermal_profiles().into_iter().next());
+
+    let cmd = match level {
+        "full" => fan.and_then(|f| {
+            f.pwm_index.map(|idx| CollectorCommand::SetFanProfileAndMode {
+                hwmon_path: f.hwmon_path,
+                pwm_index: idx,
+                mode: 0,
+                profile_path: None,
+                profile: None,
+            })
+        }),
+        "auto" => fan.and_then(|f| {
+            f.pwm_index.map(|idx| CollectorCommand::SetFanProfileAndMode {
+                hwmon_path: f.hwmon_path,
+                pwm_index: idx,
+                mode: 2,
+                profile_path: None,
+                profile: None,
+            })
+        }),
+        other => {
+            if let Some(prof) = profile {
+                if let Some(f) = fan {
+                    if let Some(idx) = f.pwm_index {
+                        Some(CollectorCommand::SetFanProfileAndMode {
+                            hwmon_path: f.hwmon_path,
+                            pwm_index: idx,
+                            mode: 2,
+                            profile_path: Some(prof.path),
+                            profile: Some(other.to_string()),
+                        })
+                    } else {
+                        Some(CollectorCommand::SetThermalProfile {
+                            path: prof.path,
+                            profile: other.to_string(),
+                        })
+                    }
+                } else {
+                    Some(CollectorCommand::SetThermalProfile {
+                        path: prof.path,
+                        profile: other.to_string(),
+                    })
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(c) = cmd {
+        let _ = collector.send(c);
+    } else {
+        let _ = collector.send(CollectorCommand::FanActionCompleted(
+            "No controllable fan or thermal profile found".to_string(),
+        ));
+    }
+}
+
 fn show_window_in_mode(app: &tauri::AppHandle, mode: &str) {
+    if let Some(collector) = app.try_state::<CollectorHandle>() {
+        let _ = collector.send(CollectorCommand::SetWindowHidden(false));
+    }
     if let Some(win) = app.get_webview_window("main") {
         if mode == "control-center" {
             let _ = win.unmaximize();
@@ -186,17 +380,30 @@ fn show_window_in_mode(app: &tauri::AppHandle, mode: &str) {
 }
 
 pub fn run(start_panel: bool, start_hidden_tray: bool) {
+    if try_activate_existing_instance(start_panel, start_hidden_tray) {
+        return;
+    }
+
     let initial_mode = if start_panel {
         "control-center".to_string()
     } else {
         "full".to_string()
     };
 
-    tauri::Builder::default()
-        .manage(InitialMode(initial_mode.clone()))
+    let socket_path_holder: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let socket_setup = Arc::clone(&socket_path_holder);
+
+    let app = tauri::Builder::default()
+        .manage(InitialMode(initial_mode))
         .setup(move |app| {
-            let collector = spawn_collector(app.handle().clone());
+            let collector = spawn_collector(app.handle().clone(), start_hidden_tray);
             app.manage(collector);
+
+            if let Some(sock) = start_instance_listener(app.handle().clone()) {
+                if let Ok(mut guard) = socket_setup.lock() {
+                    *guard = Some(sock);
+                }
+            }
 
             if let Some(win) = app.get_webview_window("main") {
                 if start_panel {
@@ -208,31 +415,54 @@ pub fn run(start_panel: bool, start_hidden_tray: bool) {
                 }
             }
 
-            // Native Linux top-bar System Tray (Ayatana AppIndicator)
-            let open_cc = MenuItem::with_id(app, "open_cc", "Open Control Center", true, None::<&str>)?;
-            let open_full = MenuItem::with_id(app, "open_full", "Open Full Task Manager", true, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let fan_quiet = MenuItem::with_id(app, "fan_quiet", "Fan: Quiet", true, None::<&str>)?;
-            let fan_balanced = MenuItem::with_id(app, "fan_balanced", "Fan: Balanced", true, None::<&str>)?;
-            let fan_perf = MenuItem::with_id(app, "fan_performance", "Fan: Performance", true, None::<&str>)?;
-            let fan_full = MenuItem::with_id(app, "fan_full", "Fan: Full Speed (100%)", true, None::<&str>)?;
+            // Build dynamic native Linux top-bar System Tray (Ayatana AppIndicator)
+            let menu = Menu::new(app)?;
+            let open_cc =
+                MenuItem::with_id(app, "open_cc", "Open Control Center", true, None::<&str>)?;
+            let open_full =
+                MenuItem::with_id(app, "open_full", "Open Full Task Manager", true, None::<&str>)?;
+            menu.append(&open_cc)?;
+            menu.append(&open_full)?;
+
+            let components = Components::new_with_refreshed_list();
+            let (_, detected_fans) = collect_sensors_and_fans(&components, &[]);
+            let detected_profiles = read_thermal_profiles();
+            let has_pwm_fan = detected_fans.iter().any(|f| f.pwm_index.is_some());
+            let first_profile = detected_profiles.first();
+
+            if has_pwm_fan || first_profile.is_some() {
+                let sep1 = PredefinedMenuItem::separator(app)?;
+                menu.append(&sep1)?;
+
+                if let Some(prof) = first_profile {
+                    for choice in ordered_profile_choices(&prof.choices) {
+                        let id = format!("fan_profile:{choice}");
+                        let label = format!("Fan: {}", format_profile_label(&choice));
+                        let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
+                        menu.append(&item)?;
+                    }
+                } else if has_pwm_fan {
+                    let auto_item =
+                        MenuItem::with_id(app, "fan_auto", "Fan: Auto", true, None::<&str>)?;
+                    menu.append(&auto_item)?;
+                }
+
+                if has_pwm_fan {
+                    let full_item = MenuItem::with_id(
+                        app,
+                        "fan_full",
+                        "Fan: Full Speed (100%)",
+                        true,
+                        None::<&str>,
+                    )?;
+                    menu.append(&full_item)?;
+                }
+            }
+
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &open_cc,
-                    &open_full,
-                    &sep1,
-                    &fan_quiet,
-                    &fan_balanced,
-                    &fan_perf,
-                    &fan_full,
-                    &sep2,
-                    &quit,
-                ],
-            )?;
+            menu.append(&sep2)?;
+            menu.append(&quit)?;
 
             let mut builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
@@ -243,31 +473,21 @@ pub fn run(start_panel: bool, start_hidden_tray: bool) {
             }
 
             builder
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open_cc" => show_window_in_mode(app, "control-center"),
-                    "open_full" => show_window_in_mode(app, "full"),
-                    "fan_quiet" => {
-                        std::thread::spawn(|| {
-                            let _ = run_set_fan_cli("quiet");
-                        });
+                .on_menu_event(|app, event| {
+                    let id = event.id.as_ref();
+                    if id == "open_cc" {
+                        show_window_in_mode(app, "control-center");
+                    } else if id == "open_full" {
+                        show_window_in_mode(app, "full");
+                    } else if id == "fan_full" {
+                        dispatch_tray_fan_action(app, "full");
+                    } else if id == "fan_auto" {
+                        dispatch_tray_fan_action(app, "auto");
+                    } else if let Some(profile) = id.strip_prefix("fan_profile:") {
+                        dispatch_tray_fan_action(app, profile);
+                    } else if id == "quit" {
+                        app.exit(0);
                     }
-                    "fan_balanced" => {
-                        std::thread::spawn(|| {
-                            let _ = run_set_fan_cli("balanced");
-                        });
-                    }
-                    "fan_performance" => {
-                        std::thread::spawn(|| {
-                            let _ = run_set_fan_cli("performance");
-                        });
-                    }
-                    "fan_full" => {
-                        std::thread::spawn(|| {
-                            let _ = run_set_fan_cli("full");
-                        });
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
                 })
                 .build(app)?;
 
@@ -285,8 +505,38 @@ pub fn run(start_panel: bool, start_hidden_tray: bool) {
             set_fan_manual_pct_cmd,
             set_fan_profile_and_mode_cmd,
             set_thermal_profile_cmd,
+            hide_to_tray,
             quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Ok(mut guard) = socket_path_holder.lock() {
+                if let Some(sock) = guard.take() {
+                    let _ = fs::remove_file(sock);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_choices_ordered_consistently() {
+        let raw = vec![
+            "performance".to_string(),
+            "quiet".to_string(),
+            "balanced".to_string(),
+            "low-power".to_string(),
+        ];
+        assert_eq!(
+            ordered_profile_choices(&raw),
+            vec!["low-power", "quiet", "balanced", "performance"]
+        );
+    }
 }

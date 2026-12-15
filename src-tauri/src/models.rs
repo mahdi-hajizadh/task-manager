@@ -362,8 +362,10 @@ pub enum CollectorCommand {
         path: String,
         profile: String,
     },
+    FanActionCompleted(String),
     SetInterval(Duration),
     SetPaused(bool),
+    SetWindowHidden(bool),
 }
 
 // ---------------------------------------------------------------------------
