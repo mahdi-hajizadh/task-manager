@@ -42,6 +42,12 @@ A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monit
 - **Detailed Hardware Info (`Hardware Info` tab):**
   - Copyable monospace reports across 8 sub-tabs: **OS**, **CPU**, **RAM**, **GPU**, **Disk / ROM**, **Network**, **Battery**, and **Users**.
 
+- **macOS-Style Control Center & Top-Bar Integration:**
+  - **Native GNOME Shell Top-Bar Popover Extension** (`gnome-extension/task-manager-panel@mahdi-hajizadh`, GNOME 45–50): places an icon in the top bar; left-clicking opens a Control Center popover anchored directly beneath the icon with live CPU, Dual-GPU, RAM, Storage/ROM, Battery, Fan Speed Slider, and launch buttons.
+  - **Built-in System Tray Icon (`--tray`):** cross-desktop StatusNotifierItem (`ksni`) top-bar icon with live metrics, quick Fan Speed submenu, and 1-click Control Center / Full View launch (works on Ubuntu AppIndicators, KDE Plasma, Fedora, Arch).
+  - **Compact Control Center Mode (`--panel`):** sleek macOS-style dark rounded tile view with 1-click toggle to the Full Task Manager.
+  - **One-Command Desktop Installer (`./install.sh`):** installs the binary, app icon, Ubuntu Applications menu launcher, and GNOME Shell extension.
+
 - **UI Controls & Themes:**
   - 6 built-in themes (`darkly`, `flatly`, `cyborg`, `superhero`, `cosmo`, `solar`).
   - Adjustable refresh interval (`1s`, `2s`, `5s`), Pause/Resume toggle, and manual Hardware Refresh.
@@ -52,15 +58,20 @@ A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monit
 
 ```text
 .
-├── Cargo.toml         # Crate metadata and dependencies (eframe, sysinfo, chrono, serde_json)
+├── Cargo.toml         # Crate metadata and dependencies (eframe, sysinfo, chrono, serde_json, ksni)
 ├── Cargo.lock         # Locked dependency versions
+├── install.sh         # Installs binary, icon, desktop entry, and GNOME Shell top-bar extension
+├── uninstall.sh       # Cleanly removes all installed files
+├── assets/            # App SVG icon, monochrome top-bar icon, and .desktop launcher
+├── gnome-extension/   # Native GNOME Shell 45–50 macOS-style top-bar Control Center popover
 ├── README.md
 └── src/
-    ├── main.rs        # Application entry point & eframe window configuration
+    ├── main.rs        # CLI flags (--panel, --tray, --set-fan) & eframe entry point
     ├── models.rs      # Data models, multi-GPU rolling history, themes, formatters
     ├── hardware.rs    # Linux-native telemetry (hwmon, DRM, nvidia-smi, diskstats, lsblk, power_supply, pkexec fan control)
     ├── collector.rs   # Background sampling thread with Arc<SystemSnapshot> & command channel
-    └── ui.rs          # egui interface (summary cards, tables, custom charts, fan slider)
+    ├── tray.rs        # Lightweight Linux StatusNotifierItem (--tray) top-bar daemon
+    └── ui.rs          # egui interface (Full Task Manager + macOS-style Control Center compact view)
 ```
 
 ---
@@ -87,6 +98,32 @@ source "$HOME/.cargo/env"
 - `lspci` (`pciutils`) & `lsblk` (`util-linux`) — GPU names and physical storage drive metadata.
 - `pkexec` (`polkit`) — graphical administrator prompt for fan/thermal profile changes.
 - `dmidecode` (requires root) — physical RAM stick slot/part details.
+
+---
+
+## Install as a Desktop App + Top-Bar Control Center
+
+```bash
+# Build & install binary, app icon, desktop launcher, and GNOME top-bar extension
+./install.sh
+
+# Uninstall everything cleanly
+./uninstall.sh
+```
+
+After running `./install.sh`:
+- **Try the top-bar tray icon immediately** (no logout needed):
+  ```bash
+  ~/.local/bin/rust-task-manager --tray &
+  ```
+- **Or open the macOS-style Control Center directly:**
+  ```bash
+  ~/.local/bin/rust-task-manager --panel
+  ```
+- **Native GNOME Shell Top-Bar Popover (anchored under the top-bar icon):** log out and log back in once on Wayland, then enable it with:
+  ```bash
+  gnome-extensions enable task-manager-panel@mahdi-hajizadh
+  ```
 
 ---
 

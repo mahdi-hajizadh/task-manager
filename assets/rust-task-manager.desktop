@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=System Task Manager
+GenericName=Hardware Monitor & Control Center
+Comment=Linux-native Rust Task Manager, Dual-GPU Monitor & Fan Speed Control
+Exec=%h/.local/bin/rust-task-manager
+Icon=rust-task-manager
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=task;manager;monitor;cpu;gpu;ram;fan;temperature;control;
+StartupWMClass=rust-task-manager
+Actions=control-center;tray;
+
+[Desktop Action control-center]
+Name=Open Control Center (Compact)
+Exec=%h/.local/bin/rust-task-manager --panel
+
+[Desktop Action tray]
+Name=Start Top-Bar Tray Icon
+Exec=%h/.local/bin/rust-task-manager --tray

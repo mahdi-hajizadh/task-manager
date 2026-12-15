@@ -1,0 +1,141 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* macOS Ambient Backdrops */
+.theme-midnight {
+  background:
+    radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.14), transparent 42%),
+    radial-gradient(circle at 88% 12%, rgba(16, 185, 129, 0.13), transparent 40%),
+    radial-gradient(circle at 50% 95%, rgba(139, 92, 246, 0.12), transparent 45%),
+    #0b0f17;
+  color: #f4f7fb;
+}
+
+.theme-obsidian {
+  background:
+    radial-gradient(circle at 15% 10%, rgba(14, 165, 233, 0.08), transparent 38%),
+    radial-gradient(circle at 85% 90%, rgba(16, 185, 129, 0.07), transparent 40%),
+    #050608;
+  color: #f5f7fa;
+}
+
+.theme-light {
+  background:
+    radial-gradient(circle at 10% 10%, rgba(56, 189, 248, 0.14), transparent 40%),
+    radial-gradient(circle at 90% 15%, rgba(16, 185, 129, 0.12), transparent 42%),
+    #edf1f7;
+  color: #111827;
+}
+
+/* macOS Glass Tiles */
+.glass-tile {
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 10px 28px -12px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(22px);
+}
+
+.glass-tile:hover {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.theme-light .glass-tile {
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 8px 24px -10px rgba(15, 23, 42, 0.12);
+}
+
+.theme-light .glass-tile:hover {
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+.glass-subtle {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.theme-light .glass-subtle {
+  background: rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+}
+
+/* macOS Control Center Thick Pill Slider */
+.apple-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 26px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.2s ease;
+}
+
+.theme-light .apple-slider {
+  background: rgba(15, 23, 42, 0.09);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+}
+
+.apple-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow:
+    -400px 0 0 388px var(--slider-fill, #38bdf8),
+    0 2px 8px rgba(0, 0, 0, 0.38);
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  cursor: grab;
+  transition: transform 0.15s ease;
+}
+
+.apple-slider:active::-webkit-slider-thumb {
+  cursor: grabbing;
+  transform: scale(0.96);
+}
+
+/* Custom Sleek Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}

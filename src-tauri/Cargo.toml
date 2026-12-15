@@ -1,0 +1,22 @@
+[package]
+name = "rust-task-manager"
+version = "0.4.0"
+edition = "2021"
+authors = ["Mehdi Hajizadeh"]
+license = "MIT"
+description = "macOS-inspired Linux Task Manager, Dual-GPU Monitor & Fan Control Center"
+repository = "https://github.com/mahdi-hajizadh/task-manager"
+
+[lib]
+name = "rust_task_manager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.33"
+chrono = "0.4"
