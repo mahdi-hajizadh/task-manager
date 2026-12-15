@@ -1,4 +1,5 @@
 pub mod collector;
+mod disk_usage;
 pub mod hardware;
 pub mod models;
 
@@ -395,6 +396,7 @@ pub fn run(start_panel: bool, start_hidden_tray: bool) {
 
     let app = tauri::Builder::default()
         .manage(InitialMode(initial_mode))
+        .manage(disk_usage::ScanState::default())
         .setup(move |app| {
             let collector = spawn_collector(app.handle().clone(), start_hidden_tray);
             app.manage(collector);
@@ -498,6 +500,8 @@ pub fn run(start_panel: bool, start_hidden_tray: bool) {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            disk_usage::analyze_disk,
+            disk_usage::cancel_disk_analysis,
             get_snapshot,
             get_initial_mode,
             refresh_hardware,

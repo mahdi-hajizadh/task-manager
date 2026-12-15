@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Copy, Check } from "lucide-react";
 import { HardwareTexts } from "../types";
+import { DiskUsage } from "./DiskUsage";
 
 type SubTab = keyof HardwareTexts;
 
@@ -74,6 +75,7 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ texts }) => {
         <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap select-text opacity-90">
           {content}
         </pre>
+        {sub === "disk_text" && <DiskUsage />}
       </div>
     </div>
   );
