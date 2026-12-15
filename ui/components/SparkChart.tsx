@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 
 export interface SparkSeries {
   name: string;
@@ -26,28 +26,45 @@ export const SparkChart: React.FC<SparkChartProps> = ({
   height = 126,
 }) => {
   const uid = useId().replace(/:/g, "");
-  const viewW = 460;
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewW, setViewW] = useState(520);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = Math.round(el.clientWidth);
+      if (w >= 160) setViewW(w);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const viewH = height;
   const safeMax = Math.max(0.01, maxVal);
   const padTop = 8;
   const padBottom = 6;
+  const padX = 4;
+  const plotW = Math.max(1, viewW - padX * 2);
   const plotH = viewH - padTop - padBottom;
 
   let hasAnyData = false;
 
   const rendered = series.map((s, sIdx) => {
     const count = s.data.length;
-    const xOffset = (HISTORY_LEN - count) / (HISTORY_LEN - 1);
     const segments: { x: number; y: number }[][] = [];
     let current: { x: number; y: number }[] = [];
 
     s.data.forEach((val, idx) => {
       if (val !== null && Number.isFinite(val)) {
         hasAnyData = true;
-        const tx = Math.max(0, Math.min(1, xOffset + idx / (HISTORY_LEN - 1)));
+        // Start from the LEFT edge (x = padX) and grow rightward across the full chart
+        const tx = Math.max(0, Math.min(1, idx / (HISTORY_LEN - 1)));
         const ty = Math.max(0, Math.min(1, val / safeMax));
         current.push({
-          x: tx * viewW,
+          x: padX + tx * plotW,
           y: padTop + plotH * (1 - ty),
         });
       } else if (current.length > 0) {
@@ -82,7 +99,10 @@ export const SparkChart: React.FC<SparkChartProps> = ({
         </div>
       </div>
 
-      <div className="relative rounded-xl overflow-hidden bg-slate-900/[0.04] dark:bg-black/30 border border-slate-900/10 dark:border-white/[0.06]">
+      <div
+        ref={containerRef}
+        className="relative rounded-xl overflow-hidden bg-slate-900/[0.04] dark:bg-black/30 border border-slate-900/10 dark:border-white/[0.06]"
+      >
         <svg viewBox={`0 0 ${viewW} ${viewH}`} className="w-full block" style={{ height }}>
           <defs>
             {rendered.map((r) => (

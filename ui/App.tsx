@@ -86,7 +86,11 @@ export default function App() {
     (async () => {
       try {
         const initMode = await invoke<string>("get_initial_mode");
-        if (initMode === "control-center") setViewMode("control-center");
+        if (initMode === "control-center") {
+          setViewMode("control-center");
+        } else {
+          getCurrentWindow().maximize().catch(() => {});
+        }
       } catch {
         // Ignore if previewing outside Tauri
       }
@@ -125,8 +129,8 @@ export default function App() {
         await win.setSize(new LogicalSize(430, 720));
         await win.setTitle("Control Center");
       } else {
-        await win.setSize(new LogicalSize(1180, 780));
         await win.setTitle("System Task Manager");
+        await win.maximize();
       }
     } catch {
       // Ignore outside Tauri

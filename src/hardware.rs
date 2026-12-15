@@ -488,13 +488,21 @@ fn read_linux_drm_gpus(
             }
         }
 
-        // Intel i915 / xe frequency paths (prefer actual running clock `gt_act_freq_mhz`)
+        // Intel i915 / xe frequency paths (skip transient 0 MHz RC6 idle readings when cur/rps is active)
         if clock_mhz.is_none() {
-            clock_mhz = read_sysfs_u64(&card_path, "gt_act_freq_mhz")
-                .or_else(|| read_sysfs_u64(&card_path, "gt_cur_freq_mhz"))
-                .or_else(|| read_sysfs_u64(&card_path.join("gt/gt0"), "rps_act_freq_mhz"))
-                .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "act_freq"))
-                .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "cur_freq"));
+            let candidates = [
+                read_sysfs_u64(&card_path, "gt_act_freq_mhz"),
+                read_sysfs_u64(&card_path.join("gt/gt0"), "rps_act_freq_mhz"),
+                read_sysfs_u64(&card_path, "gt_cur_freq_mhz"),
+                read_sysfs_u64(&card_path.join("gt/gt0"), "rps_cur_freq_mhz"),
+                read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "act_freq"),
+                read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "cur_freq"),
+            ];
+            clock_mhz = candidates
+                .into_iter()
+                .flatten()
+                .find(|&v| v > 0)
+                .or_else(|| read_sysfs_u64(&card_path, "gt_act_freq_mhz"));
         }
         if max_clock_mhz.is_none() {
             max_clock_mhz = read_sysfs_u64(&card_path, "gt_RP0_freq_mhz")
@@ -970,6 +978,27 @@ pub fn is_allowed_sysfs_path(path: &Path) -> bool {
     path == Path::new("/sys/firmware/acpi/platform_profile")
 }
 
+fn format_pkexec_error(code: Option<i32>, stderr_bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(stderr_bytes);
+    let lower = raw.to_ascii_lowercase();
+    if code == Some(126) || lower.contains("request dismissed") || lower.contains("not authorized") {
+        return "Authentication cancelled".to_string();
+    }
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "Authentication cancelled or failed".to_string();
+    }
+    let clean = first_line
+        .strip_prefix("Error executing command as another user:")
+        .map(str::trim)
+        .unwrap_or(first_line);
+    format!("Fan control failed: {clean}")
+}
+
 fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
     if writes.is_empty() {
         return Ok(());
@@ -1030,12 +1059,7 @@ fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
         if output.status.success() {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if err.is_empty() {
-                Err("Authentication cancelled or failed".to_string())
-            } else {
-                Err(format!("Fan control failed: {err}"))
-            }
+            Err(format_pkexec_error(output.status.code(), &output.stderr))
         }
     } else if writes.len() == 2 {
         let p0 = writes[0].0.to_string_lossy().into_owned();
@@ -1062,12 +1086,7 @@ fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
         if output.status.success() {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if err.is_empty() {
-                Err("Authentication cancelled or failed".to_string())
-            } else {
-                Err(format!("Fan control failed: {err}"))
-            }
+            Err(format_pkexec_error(output.status.code(), &output.stderr))
         }
     } else {
         Err("Unsupported batch sysfs write count".to_string())

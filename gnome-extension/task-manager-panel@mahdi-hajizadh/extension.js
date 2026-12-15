@@ -2,6 +2,7 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
+import Pango from 'gi://Pango';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -87,7 +88,10 @@ function createTile(title, accentHex) {
         x_expand: true,
     });
 
-    const topRow = new St.BoxLayout({x_expand: true});
+    const topRow = new St.BoxLayout({
+        x_expand: true,
+        style: 'spacing: 6px;',
+    });
     const titleLabel = new St.Label({
         text: title,
         style_class: 'tm-tile-title',
@@ -95,6 +99,8 @@ function createTile(title, accentHex) {
         x_expand: true,
         y_align: Clutter.ActorAlign.CENTER,
     });
+    titleLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+
     const valLabel = new St.Label({
         text: '...',
         style_class: 'tm-tile-val',
@@ -106,19 +112,67 @@ function createTile(title, accentHex) {
     const subLabel = new St.Label({
         text: 'Loading...',
         style_class: 'tm-tile-sub',
+        x_expand: true,
     });
+    subLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
 
-    const barBg = new St.Widget({
+    const barBg = new St.BoxLayout({
         style_class: 'tm-bar-bg',
         x_expand: true,
-        layout_manager: new Clutter.BinLayout(),
+        clip_to_allocation: true,
     });
+    barBg.set_text_direction(Clutter.TextDirection.LTR);
+
     const barFill = new St.Widget({
         style_class: 'tm-bar-fill',
-        style: `background-color: ${accentHex}; width: 0px;`,
+        x_expand: false,
+        y_expand: true,
         x_align: Clutter.ActorAlign.START,
+        style: `background-color: ${accentHex}; width: 0px;`,
     });
     barBg.add_child(barFill);
+
+    let lastFrac = 0;
+    let lastColor = accentHex;
+    let appliedWidth = -1;
+    let appliedColor = '';
+    let barIdleId = 0;
+
+    const applyBar = () => {
+        const allocW = Math.round(barBg.get_width());
+        if (allocW <= 10)
+            return false;
+        let widthPx = Math.round(lastFrac * allocW);
+        if (lastFrac > 0 && widthPx < 3)
+            widthPx = 3;
+        if (lastFrac >= 0.999)
+            widthPx = allocW;
+        if (widthPx === appliedWidth && lastColor === appliedColor)
+            return true;
+        appliedWidth = widthPx;
+        appliedColor = lastColor;
+        barFill.set_style(`background-color: ${lastColor}; width: ${widthPx}px;`);
+        return true;
+    };
+
+    const scheduleBarSync = () => {
+        if (barIdleId !== 0)
+            return;
+        barIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            barIdleId = 0;
+            if (barBg.get_stage())
+                applyBar();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+
+    barBg.connect('notify::allocation', scheduleBarSync);
+    barBg.connect('destroy', () => {
+        if (barIdleId !== 0) {
+            GLib.Source.remove(barIdleId);
+            barIdleId = 0;
+        }
+    });
 
     box.add_child(topRow);
     box.add_child(subLabel);
@@ -134,10 +188,10 @@ function createTile(title, accentHex) {
         update(valText, subText, frac, colorHex) {
             valLabel.set_text(valText);
             subLabel.set_text(subText);
-            const clamped = Math.max(0, Math.min(1, Number.isFinite(frac) ? frac : 0));
-            const trackW = barBg.width > 10 ? barBg.width : 142;
-            const widthPx = Math.round(clamped * trackW);
-            barFill.set_style(`background-color: ${colorHex}; width: ${widthPx}px;`);
+            lastFrac = Math.max(0, Math.min(1, Number.isFinite(frac) ? frac : 0));
+            lastColor = colorHex;
+            if (!applyBar())
+                scheduleBarSync();
             titleLabel.set_style(`color: ${colorHex};`);
         },
     };
@@ -152,6 +206,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         this._cancellable = new Gio.Cancellable();
         this._timerId = null;
         this._warmTimerId = null;
+        this._statusTimerId = null;
         this._prevCpu = null;
         this._prevRc6 = null;
         this._prevDisk = null;
@@ -220,16 +275,19 @@ class TaskManagerIndicator extends PanelMenu.Button {
             text: 'System Control Center',
             style_class: 'tm-header-title',
             x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
         }));
         this._statusHeader = new St.Label({
             text: 'Live',
             style_class: 'tm-header-sub',
+            y_align: Clutter.ActorAlign.CENTER,
         });
+        this._statusHeader.clutter_text.ellipsize = Pango.EllipsizeMode.END;
         header.add_child(this._statusHeader);
         root.add_child(header);
 
         // Row 1: CPU & RAM
-        const row1 = new St.BoxLayout({style_class: 'tm-row', x_expand: true});
+        const row1 = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
         this._cpuTile = createTile('CPU', '#00bc8c');
         this._ramTile = createTile('RAM', '#3498db');
         row1.add_child(this._cpuTile.box);
@@ -237,7 +295,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         root.add_child(row1);
 
         // Row 2: GPU 1 (NVIDIA) & GPU 2 (Intel/AMD)
-        const row2 = new St.BoxLayout({style_class: 'tm-row', x_expand: true});
+        const row2 = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
         this._gpu1Tile = createTile('GPU 1 · NVIDIA', '#9b59b6');
         this._gpu2Tile = createTile('GPU 2 · Intel', '#00b4d8');
         row2.add_child(this._gpu1Tile.box);
@@ -245,7 +303,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         root.add_child(row2);
 
         // Row 3: Storage / ROM & Battery
-        const row3 = new St.BoxLayout({style_class: 'tm-row', x_expand: true});
+        const row3 = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
         this._diskTile = createTile('Storage / ROM', '#f39c18');
         this._batTile = createTile('Battery', '#00bc8c');
         row3.add_child(this._diskTile.box);
@@ -325,7 +383,7 @@ class TaskManagerIndicator extends PanelMenu.Button {
         root.add_child(fanBox);
 
         // Action Buttons Row
-        const btnRow = new St.BoxLayout({style_class: 'tm-row', x_expand: true});
+        const btnRow = new St.BoxLayout({style_class: 'tm-row', x_expand: true, homogeneous: true});
 
         const panelBtn = new St.Button({
             label: 'Control Panel',
@@ -376,10 +434,26 @@ class TaskManagerIndicator extends PanelMenu.Button {
         }
     }
 
+    _setTransientStatus(text, resetAfterSecs = 5) {
+        if (this._statusTimerId !== null) {
+            GLib.Source.remove(this._statusTimerId);
+            this._statusTimerId = null;
+        }
+        this._statusHeader.set_text(text);
+        if (resetAfterSecs > 0) {
+            this._statusTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, resetAfterSecs, () => {
+                this._statusTimerId = null;
+                if (!this._destroyed)
+                    this._statusHeader.set_text('Live');
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
     _applyFanLevel(level) {
         try {
             const bin = this._resolveAppBinary();
-            this._statusHeader.set_text(`Applying ${level}...`);
+            this._setTransientStatus(`Applying ${formatStepLabel(level)}...`, 0);
             const proc = Gio.Subprocess.new(
                 [bin, '--set-fan', level],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
@@ -389,19 +463,21 @@ class TaskManagerIndicator extends PanelMenu.Button {
                     return;
                 try {
                     const [, stdout, stderr] = p.communicate_utf8_finish(res);
-                    if (p.get_successful())
-                        this._statusHeader.set_text(stdout.trim() || `Fan: ${level}`);
-                    else
-                        this._statusHeader.set_text(stderr.trim() || 'Cancelled');
+                    if (p.get_successful()) {
+                        this._setTransientStatus(stdout.trim() || `Fan: ${formatStepLabel(level)}`, 5);
+                    } else {
+                        const errLine = (stderr || '').trim().split('\n')[0] || 'Cancelled';
+                        this._setTransientStatus(errLine, 5);
+                    }
                 } catch {
                     if (!this._destroyed)
-                        this._statusHeader.set_text('Error');
+                        this._setTransientStatus('Error', 5);
                 }
                 if (!this._destroyed)
                     this._refreshFanAndProfile();
             });
         } catch (e) {
-            this._statusHeader.set_text('App not found');
+            this._setTransientStatus('App not found', 5);
             logError(e, 'Failed to apply fan level');
         }
     }
@@ -430,6 +506,10 @@ class TaskManagerIndicator extends PanelMenu.Button {
 
     _stopTimer() {
         this._stopWarmTimer();
+        if (this._statusTimerId !== null) {
+            GLib.Source.remove(this._statusTimerId);
+            this._statusTimerId = null;
+        }
         if (this._timerId !== null) {
             GLib.Source.remove(this._timerId);
             this._timerId = null;
@@ -638,12 +718,24 @@ class TaskManagerIndicator extends PanelMenu.Button {
                 }
             }
 
-            const actFreq = readTextFile(`${base}/gt_act_freq_mhz`)
-                || readTextFile(`${base}/gt_cur_freq_mhz`);
+            const freqCandidates = [
+                readTextFile(`${base}/gt_act_freq_mhz`),
+                readTextFile(`${base}/gt/gt0/rps_act_freq_mhz`),
+                readTextFile(`${base}/gt_cur_freq_mhz`),
+                readTextFile(`${base}/gt/gt0/rps_cur_freq_mhz`),
+            ]
+                .filter(v => v !== null)
+                .map(v => parseInt(v, 10))
+                .filter(n => Number.isFinite(n));
+            const nonZeroFreq = freqCandidates.find(n => n > 0);
+            if (nonZeroFreq !== undefined)
+                clock = nonZeroFreq;
+            else if (freqCandidates.length > 0)
+                clock = freqCandidates[0];
+
             const maxFreq = readTextFile(`${base}/gt_RP0_freq_mhz`)
-                || readTextFile(`${base}/gt_max_freq_mhz`);
-            if (actFreq !== null)
-                clock = parseInt(actFreq, 10);
+                || readTextFile(`${base}/gt_max_freq_mhz`)
+                || readTextFile(`${base}/gt/gt0/rps_RP0_freq_mhz`);
             if (maxFreq !== null)
                 maxClock = parseInt(maxFreq, 10);
 
@@ -729,10 +821,12 @@ class TaskManagerIndicator extends PanelMenu.Button {
             if (type !== 'battery' && !name.startsWith('BAT'))
                 continue;
 
-            const cap = parseInt(readTextFile(`${base}/capacity`) || '0', 10);
+            const rawCap = parseInt(readTextFile(`${base}/capacity`) || '0', 10);
+            const cap = Number.isFinite(rawCap) ? Math.max(0, Math.min(100, rawCap)) : 0;
             const status = readTextFile(`${base}/status`) || 'Unknown';
             const pwrRaw = readTextFile(`${base}/power_now`);
-            const pwrStr = pwrRaw !== null ? ` · ${(Math.abs(parseInt(pwrRaw, 10)) / 1e6).toFixed(1)}W` : '';
+            const pwrVal = pwrRaw !== null ? Math.abs(parseInt(pwrRaw, 10)) / 1e6 : 0;
+            const pwrStr = pwrVal > 0.05 ? ` · ${pwrVal.toFixed(1)}W` : '';
             const col = cap <= 20 ? '#e74c3c' : '#00bc8c';
             this._batTile.update(`${cap}%`, `${status}${pwrStr}`, cap / 100, col);
             return;

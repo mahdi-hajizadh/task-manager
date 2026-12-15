@@ -364,16 +364,16 @@ fn show_window_in_mode(app: &tauri::AppHandle, mode: &str) {
         let _ = collector.send(CollectorCommand::SetWindowHidden(false));
     }
     if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
         if mode == "control-center" {
             let _ = win.unmaximize();
             let _ = win.set_size(Size::Logical(LogicalSize::new(430.0, 720.0)));
             let _ = win.set_title("Control Center");
         } else {
-            let _ = win.set_size(Size::Logical(LogicalSize::new(1180.0, 780.0)));
             let _ = win.set_title("System Task Manager");
+            let _ = win.maximize();
         }
-        let _ = win.unminimize();
-        let _ = win.show();
         let _ = win.set_focus();
         let _ = win.emit("set-view-mode", mode);
     }
@@ -407,8 +407,12 @@ pub fn run(start_panel: bool, start_hidden_tray: bool) {
 
             if let Some(win) = app.get_webview_window("main") {
                 if start_panel {
+                    let _ = win.unmaximize();
                     let _ = win.set_size(Size::Logical(LogicalSize::new(430.0, 720.0)));
                     let _ = win.set_title("Control Center");
+                } else if !start_hidden_tray {
+                    let _ = win.set_title("System Task Manager");
+                    let _ = win.maximize();
                 }
                 if start_hidden_tray {
                     let _ = win.hide();
