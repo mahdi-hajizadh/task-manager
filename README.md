@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](#requirements-linux)
 
-A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monitor** written in **Rust** using [`eframe` / `egui`](https://github.com/emilk/egui) and [`sysinfo`](https://github.com/GuillaumeGomez/sysinfo).
+A lightweight, open-source, Linux-native desktop **Task Manager, Hardware Monitor & Control Center** written in **Rust + Tauri v2** with a **React / TypeScript / Tailwind CSS** glassmorphic interface, native **GNOME Shell** top-bar extension, and direct Linux `sysfs`/`procfs` telemetry (plus the legacy [`eframe` / `egui`](https://github.com/emilk/egui) frontend in `src/`).
 
 ---
 
@@ -42,9 +42,15 @@ A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monit
 - **Detailed Hardware Info (`Hardware Info` tab):**
   - Copyable monospace reports across 8 sub-tabs: **OS**, **CPU**, **RAM**, **GPU**, **Disk / ROM**, **Network**, **Battery**, and **Users**.
 
+- **macOS-Style Control Center & Top-Bar Integration:**
+  - **Native GNOME Shell Top-Bar Popover Extension** (`gnome-extension/task-manager-panel@mahdi-hajizadh`, GNOME 45–50): places an icon in the top bar; left-clicking opens a Control Center popover anchored directly beneath the icon with live CPU, Dual-GPU, RAM, Storage/ROM, Battery, Fan Speed Slider, and launch buttons.
+  - **Built-in System Tray Icon (`--tray`):** cross-desktop StatusNotifierItem (`ksni`) top-bar icon with live metrics, quick Fan Speed submenu, and 1-click Control Center / Full View launch (works on Ubuntu AppIndicators, KDE Plasma, Fedora, Arch).
+  - **Compact Control Center Mode (`--panel`):** sleek macOS-style dark rounded tile view with 1-click toggle to the Full Task Manager.
+  - **One-Command Desktop Installer (`./install.sh`):** installs the binary, app icon, Ubuntu Applications menu launcher, and GNOME Shell extension.
+
 - **UI Controls & Themes:**
-  - 6 built-in themes (`darkly`, `flatly`, `cyborg`, `superhero`, `cosmo`, `solar`).
-  - Adjustable refresh interval (`1s`, `2s`, `5s`), Pause/Resume toggle, and manual Hardware Refresh.
+  - 3 built-in macOS-inspired themes (**Midnight**, **Obsidian**, **Light**) persisted in `localStorage`.
+  - Adjustable refresh interval (`1s`, `2s`, `5s`), Pause/Resume toggle, manual Hardware Refresh, explicit **Hide to Tray**, and single-instance window activation.
 
 ---
 
@@ -52,15 +58,21 @@ A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monit
 
 ```text
 .
-├── Cargo.toml         # Crate metadata and dependencies (eframe, sysinfo, chrono, serde_json)
-├── Cargo.lock         # Locked dependency versions
-├── README.md
-└── src/
-    ├── main.rs        # Application entry point & eframe window configuration
-    ├── models.rs      # Data models, multi-GPU rolling history, themes, formatters
-    ├── hardware.rs    # Linux-native telemetry (hwmon, DRM, nvidia-smi, diskstats, lsblk, power_supply, pkexec fan control)
-    ├── collector.rs   # Background sampling thread with Arc<SystemSnapshot> & command channel
-    └── ui.rs          # egui interface (summary cards, tables, custom charts, fan slider)
+├── package.json       # React 18, TypeScript, Tailwind CSS, Vite, Tauri v2 CLI
+├── ui/                # React + Tailwind macOS-style UI (Control Center & Full Monitor)
+├── src-tauri/         # Tauri v2 Rust backend (IPC commands, async fan control, single-instance, tray)
+│   └── src/
+│       ├── main.rs        # CLI flags (--panel, --tray, --set-fan) & entry point
+│       ├── lib.rs         # Tauri commands, dynamic AppIndicator tray, Unix socket single-instance
+│       ├── models.rs      # Data models, multi-GPU rolling history, formatters
+│       ├── hardware.rs    # Direct Linux telemetry (hwmon, DRM, nvidia-smi, diskstats, lsblk, pkexec fan control)
+│       └── collector.rs   # Background telemetry thread with non-blocking fan worker & hide-pause
+├── gnome-extension/   # Native GNOME Shell 45–50 macOS-style top-bar Control Center popover
+├── assets/            # App SVG icon, monochrome top-bar icon, and .desktop launcher
+├── install.sh         # Installs Tauri binary, icons, .desktop launcher, and GNOME Shell extension
+├── uninstall.sh       # Cleanly removes all installed files
+├── Cargo.toml & src/  # Legacy standalone eframe/egui + ksni build target
+└── README.md
 ```
 
 ---
@@ -71,12 +83,13 @@ A lightweight, open-source, Linux-native desktop **Task Manager & Hardware Monit
 ```bash
 sudo apt update
 sudo apt install -y curl build-essential pkg-config \
-  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-  libxkbcommon-dev libgtk-3-dev
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev libssl-dev patchelf
 ```
 
-### Rust Toolchain
-Install Rust via [`rustup`](https://rustup.rs/):
+### Node.js & Rust Toolchain
+- **Node.js 20+** (`npm`) for the React/Tailwind UI and Tauri v2 CLI.
+- **Rust stable** via [`rustup`](https://rustup.rs/):
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
@@ -90,14 +103,48 @@ source "$HOME/.cargo/env"
 
 ---
 
+## Install as a Desktop App + Top-Bar Control Center
+
+```bash
+# Build & install binary, app icon, desktop launcher, and GNOME top-bar extension
+./install.sh
+
+# Uninstall everything cleanly
+./uninstall.sh
+```
+
+After running `./install.sh`:
+- **Try the top-bar tray icon immediately** (no logout needed):
+  ```bash
+  ~/.local/bin/rust-task-manager --tray &
+  ```
+- **Or open the macOS-style Control Center directly:**
+  ```bash
+  ~/.local/bin/rust-task-manager --panel
+  ```
+- **Native GNOME Shell Top-Bar Popover (anchored under the top-bar icon):** log out and log back in once on Wayland, then enable it with:
+  ```bash
+  gnome-extensions enable task-manager-panel@mahdi-hajizadh
+  ```
+
+---
+
 ## Build, Test & Run
 
 ```bash
-# Run unit tests
-cargo test
+# Install frontend dependencies & build UI
+npm ci --legacy-peer-deps
+npm run build
 
-# Build & run optimized release binary
-cargo run --release
+# Run Rust backend unit tests & Clippy lints (Tauri v2)
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# Run Tauri v2 app in development mode
+npx tauri dev
+
+# Build release binary & Ubuntu .deb package
+npx tauri build --bundles deb
 ```
 
 ---

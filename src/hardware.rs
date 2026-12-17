@@ -1,9 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sysinfo::{Components, System};
@@ -17,15 +19,59 @@ use crate::models::{
 // Direct command execution & JSON helpers (no shell wrappers, no regex)
 // ---------------------------------------------------------------------------
 
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub fn run_program(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !stdout.is_empty() {
-            return Some(stdout);
+    run_program_with_timeout(program, args, DEFAULT_CMD_TIMEOUT)
+}
+
+pub fn run_program_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                if status.success() {
+                    let stdout = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !stdout.is_empty() {
+                        return Some(stdout);
+                    }
+                }
+                return None;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
-    None
 }
 
 fn json_str(val: Option<&Value>) -> Option<String> {
@@ -262,11 +308,7 @@ pub fn discover_gpus() -> GpuDiscovery {
 fn has_nvidia_smi() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        Command::new("nvidia-smi")
-            .arg("-L")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        run_program_with_timeout("nvidia-smi", &["-L"], Duration::from_secs(3)).is_some()
     })
 }
 
@@ -446,13 +488,21 @@ fn read_linux_drm_gpus(
             }
         }
 
-        // Intel i915 / xe frequency paths (prefer actual running clock `gt_act_freq_mhz`)
+        // Intel i915 / xe frequency paths (skip transient 0 MHz RC6 idle readings when cur/rps is active)
         if clock_mhz.is_none() {
-            clock_mhz = read_sysfs_u64(&card_path, "gt_act_freq_mhz")
-                .or_else(|| read_sysfs_u64(&card_path, "gt_cur_freq_mhz"))
-                .or_else(|| read_sysfs_u64(&card_path.join("gt/gt0"), "rps_act_freq_mhz"))
-                .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "act_freq"))
-                .or_else(|| read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "cur_freq"));
+            let candidates = [
+                read_sysfs_u64(&card_path, "gt_act_freq_mhz"),
+                read_sysfs_u64(&card_path.join("gt/gt0"), "rps_act_freq_mhz"),
+                read_sysfs_u64(&card_path, "gt_cur_freq_mhz"),
+                read_sysfs_u64(&card_path.join("gt/gt0"), "rps_cur_freq_mhz"),
+                read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "act_freq"),
+                read_sysfs_u64(&dev.join("tile0/gt0/freq0"), "cur_freq"),
+            ];
+            clock_mhz = candidates
+                .into_iter()
+                .flatten()
+                .find(|&v| v > 0)
+                .or_else(|| read_sysfs_u64(&card_path, "gt_act_freq_mhz"));
         }
         if max_clock_mhz.is_none() {
             max_clock_mhz = read_sysfs_u64(&card_path, "gt_RP0_freq_mhz")
@@ -869,19 +919,84 @@ pub fn read_thermal_profiles() -> Vec<ThermalProfile> {
     profiles
 }
 
+fn is_safe_sysfs_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_pwm_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("pwm") else {
+        return false;
+    };
+    let digits = rest.strip_suffix("_enable").unwrap_or(rest);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn is_allowed_sysfs_path(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
     if path
         .components()
-        .any(|c| matches!(c, Component::ParentDir))
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return false;
     }
-    path.starts_with("/sys/class/hwmon/")
-        || path.starts_with("/sys/class/platform-profile/")
-        || path.starts_with("/sys/firmware/acpi/")
+
+    // 1. /sys/class/hwmon/hwmon<N>/pwm<M>[_enable]
+    if let Ok(rel) = path.strip_prefix("/sys/class/hwmon") {
+        let parts: Vec<&str> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(os) => os.to_str(),
+                _ => None,
+            })
+            .collect();
+        if parts.len() == 2 {
+            let valid_hwmon = parts[0]
+                .strip_prefix("hwmon")
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+            return valid_hwmon && is_valid_pwm_filename(parts[1]);
+        }
+        return false;
+    }
+
+    // 2. /sys/class/platform-profile/<name>/profile
+    if let Ok(rel) = path.strip_prefix("/sys/class/platform-profile") {
+        let parts: Vec<&str> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(os) => os.to_str(),
+                _ => None,
+            })
+            .collect();
+        return parts.len() == 2 && is_safe_sysfs_segment(parts[0]) && parts[1] == "profile";
+    }
+
+    // 3. /sys/firmware/acpi/platform_profile
+    path == Path::new("/sys/firmware/acpi/platform_profile")
+}
+
+fn format_pkexec_error(code: Option<i32>, stderr_bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(stderr_bytes);
+    let lower = raw.to_ascii_lowercase();
+    if code == Some(126) || lower.contains("request dismissed") || lower.contains("not authorized") {
+        return "Authentication cancelled".to_string();
+    }
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "Authentication cancelled or failed".to_string();
+    }
+    let clean = first_line
+        .strip_prefix("Error executing command as another user:")
+        .map(str::trim)
+        .unwrap_or(first_line);
+    format!("Fan control failed: {clean}")
 }
 
 fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
@@ -891,6 +1006,14 @@ fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
     for (p, _) in writes {
         if !is_allowed_sysfs_path(p) {
             return Err(format!("Blocked invalid sysfs path: {}", p.display()));
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            if !canon.starts_with("/sys/") || !canon.is_file() {
+                return Err(format!(
+                    "Blocked sysfs symlink outside /sys/: {}",
+                    p.display()
+                ));
+            }
         }
     }
 
@@ -936,12 +1059,7 @@ fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
         if output.status.success() {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if err.is_empty() {
-                Err("Authentication cancelled or failed".to_string())
-            } else {
-                Err(format!("Fan control failed: {err}"))
-            }
+            Err(format_pkexec_error(output.status.code(), &output.stderr))
         }
     } else if writes.len() == 2 {
         let p0 = writes[0].0.to_string_lossy().into_owned();
@@ -968,12 +1086,7 @@ fn write_sysfs_values(writes: &[(&Path, &str)]) -> Result<(), String> {
         if output.status.success() {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if err.is_empty() {
-                Err("Authentication cancelled or failed".to_string())
-            } else {
-                Err(format!("Fan control failed: {err}"))
-            }
+            Err(format_pkexec_error(output.status.code(), &output.stderr))
         }
     } else {
         Err("Unsupported batch sysfs write count".to_string())
@@ -1421,21 +1534,105 @@ pub fn get_storage_details() -> Vec<StorageDrive> {
     drives
 }
 
-/// Attaches matching storage temperature readings from hwmon onto drives when possible.
-pub fn attach_drive_temps(drives: &mut [StorageDrive], sensors: &[SensorReading]) {
-    let storage_temps: Vec<f32> = sensors
-        .iter()
-        .filter(|s| {
-            s.category == SensorCategory::Storage && {
-                let l = s.label.to_ascii_lowercase();
-                l.contains("composite") || !l.contains("sensor ")
+fn read_hwmon_dir_drive_temp(hwmon_dir: &Path) -> Option<f32> {
+    let entries = fs::read_dir(hwmon_dir).ok()?;
+    let mut temp_indices: Vec<u32> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if let Some(rest) = fname.strip_prefix("temp").and_then(|s| s.strip_suffix("_input")) {
+            if let Ok(idx) = rest.parse::<u32>() {
+                temp_indices.push(idx);
             }
-        })
-        .map(|s| s.temp_c)
-        .collect();
+        }
+    }
+    temp_indices.sort_unstable();
 
-    for (idx, drive) in drives.iter_mut().enumerate() {
-        drive.temp_c = storage_temps.get(idx).copied();
+    let mut fallback: Option<f32> = None;
+    for idx in temp_indices {
+        let Some(mc) = read_sysfs_i64(hwmon_dir, &format!("temp{idx}_input")) else {
+            continue;
+        };
+        let t = mc as f32 / 1000.0;
+        if !(t.is_finite() && (-50.0..200.0).contains(&t)) {
+            continue;
+        }
+        let is_composite = read_trimmed(&hwmon_dir.join(format!("temp{idx}_label")))
+            .is_some_and(|l| l.to_ascii_lowercase().contains("composite"));
+        if is_composite {
+            return Some(t);
+        }
+        if fallback.is_none() {
+            fallback = Some(t);
+        }
+    }
+    fallback
+}
+
+/// Reads temperature directly from `/sys/block/<dev>/device/hwmon*` (NVMe & SATA `drivetemp`).
+fn read_block_device_temp_c(device: &str) -> Option<f32> {
+    let dev_name = device.strip_prefix("/dev/").unwrap_or(device);
+    if dev_name.is_empty() || dev_name.contains('/') {
+        return None;
+    }
+
+    let dev_dir = Path::new("/sys/block").join(dev_name).join("device");
+    if !dev_dir.exists() {
+        return None;
+    }
+
+    // 1. NVMe layout: /sys/block/nvme0n1/device/hwmon<N>/temp1_input
+    if let Ok(entries) = fs::read_dir(&dev_dir) {
+        let mut hwmon_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let is_hwmon = name
+                    .strip_prefix("hwmon")
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+                if is_hwmon {
+                    Some(e.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        hwmon_dirs.sort();
+        for dir in hwmon_dirs {
+            if let Some(t) = read_hwmon_dir_drive_temp(&dir) {
+                return Some(t);
+            }
+        }
+    }
+
+    // 2. SATA/SCSI drivetemp layout: /sys/block/sda/device/hwmon/hwmon<N>/temp1_input
+    let nested_hwmon = dev_dir.join("hwmon");
+    if let Ok(entries) = fs::read_dir(&nested_hwmon) {
+        let mut hwmon_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        hwmon_dirs.sort();
+        for dir in hwmon_dirs {
+            if let Some(t) = read_hwmon_dir_drive_temp(&dir) {
+                return Some(t);
+            }
+        }
+    }
+
+    None
+}
+
+/// Attaches matching storage temperature readings onto physical drives by exact sysfs mapping.
+pub fn attach_drive_temps(drives: &mut [StorageDrive], sensors: &[SensorReading]) {
+    let mut matched_any = false;
+    for drive in drives.iter_mut() {
+        let temp = read_block_device_temp_c(&drive.device);
+        if temp.is_some() {
+            matched_any = true;
+        }
+        drive.temp_c = temp;
+    }
+
+    // Unambiguous single-drive fallback when sysfs device links aren't exposed
+    if !matched_any && drives.len() == 1 {
+        drives[0].temp_c = summarize_category_temp(sensors, SensorCategory::Storage);
     }
 }
 
@@ -1466,6 +1663,7 @@ mod tests {
     #[test]
     fn sysfs_path_validation() {
         assert!(is_allowed_sysfs_path(Path::new("/sys/class/hwmon/hwmon6/pwm1_enable")));
+        assert!(is_allowed_sysfs_path(Path::new("/sys/class/hwmon/hwmon6/pwm1")));
         assert!(is_allowed_sysfs_path(Path::new(
             "/sys/class/platform-profile/platform-profile-0/profile"
         )));
@@ -1476,7 +1674,28 @@ mod tests {
         assert!(!is_allowed_sysfs_path(Path::new(
             "/sys/class/hwmon/../../etc/shadow"
         )));
+        assert!(!is_allowed_sysfs_path(Path::new(
+            "/sys/class/hwmon/hwmon6/device/uevent"
+        )));
+        assert!(!is_allowed_sysfs_path(Path::new(
+            "/sys/class/hwmon/hwmon6/temp1_input"
+        )));
+        assert!(!is_allowed_sysfs_path(Path::new(
+            "/sys/class/platform-profile/platform-profile-0/choices"
+        )));
+        assert!(!is_allowed_sysfs_path(Path::new(
+            "/sys/firmware/acpi/tables/DSDT"
+        )));
         assert!(!is_allowed_sysfs_path(Path::new("relative/path")));
+    }
+
+    #[test]
+    fn run_program_timeout_enforced() {
+        let ok = run_program_with_timeout("echo", &["hello"], Duration::from_secs(2));
+        assert_eq!(ok.as_deref(), Some("hello"));
+
+        let timed_out = run_program_with_timeout("sleep", &["5"], Duration::from_millis(80));
+        assert!(timed_out.is_none());
     }
 
     #[test]

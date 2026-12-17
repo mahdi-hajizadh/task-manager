@@ -16,6 +16,12 @@ use crate::models::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMode {
+    Full,
+    ControlCenter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKillKind {
     Terminate,
     ForceKill,
@@ -24,6 +30,7 @@ enum PendingKillKind {
 pub struct TaskManagerApp {
     collector: CollectorHandle,
 
+    window_mode: WindowMode,
     theme: AppTheme,
     active_tab: MainTab,
     hw_sub_tab: HardwareSubTab,
@@ -48,7 +55,7 @@ pub struct TaskManagerApp {
 }
 
 impl TaskManagerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new_with_mode(cc: &eframe::CreationContext<'_>, window_mode: WindowMode) -> Self {
         let theme = AppTheme::Darkly;
         theme.apply(&cc.egui_ctx);
 
@@ -56,6 +63,7 @@ impl TaskManagerApp {
 
         Self {
             collector,
+            window_mode,
             theme,
             active_tab: MainTab::Processes,
             hw_sub_tab: HardwareSubTab::Os,
@@ -69,6 +77,26 @@ impl TaskManagerApp {
             sensor_filter: None,
             fan_slider_pcts: HashMap::new(),
             fan_step_sliders: HashMap::new(),
+        }
+    }
+
+    fn switch_window_mode(&mut self, ctx: &egui::Context, mode: WindowMode) {
+        self.window_mode = mode;
+        match mode {
+            WindowMode::ControlCenter => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(380.0, 540.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(440.0, 710.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                    "Control Center — System Monitor".to_string(),
+                ));
+            }
+            WindowMode::Full => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(960.0, 680.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1240.0, 820.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                    "System Task Manager".to_string(),
+                ));
+            }
         }
     }
 
@@ -135,6 +163,13 @@ impl TaskManagerApp {
                         if ui.button(btn_text).clicked() {
                             self.paused = !self.paused;
                             self.send_cmd(CollectorCommand::SetPaused(self.paused));
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Switch to macOS-style Control Center compact view
+                        if ui.button("Control Center").clicked() {
+                            self.switch_window_mode(ctx, WindowMode::ControlCenter);
                         }
                     });
                 });
@@ -1382,6 +1417,412 @@ impl TaskManagerApp {
                 );
             });
     }
+    // -----------------------------------------------------------------------
+    // Compact macOS-style Control Center Mode
+    // -----------------------------------------------------------------------
+
+    fn render_control_center(&mut self, ctx: &egui::Context, snap: &SystemSnapshot) {
+        egui::TopBottomPanel::top("cc_header")
+            .frame(Frame::side_top_panel(&ctx.style()).inner_margin(Margin::same(10.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Control Center").size(17.0).strong());
+                    ui.label(RichText::new(&snap.last_updated).small().weak().monospace());
+
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        let full_btn = egui::Button::new(
+                            RichText::new("Full View").color(Color32::WHITE).strong(),
+                        )
+                        .fill(Color32::from_rgb(52, 152, 219))
+                        .rounding(Rounding::same(8.0));
+                        if ui.add(full_btn).clicked() {
+                            self.switch_window_mode(ctx, WindowMode::Full);
+                        }
+
+                        let pause_lbl = if self.paused { "▶" } else { "⏸" };
+                        if ui.button(pause_lbl).on_hover_text("Pause / Resume").clicked() {
+                            self.paused = !self.paused;
+                            self.send_cmd(CollectorCommand::SetPaused(self.paused));
+                        }
+                        if ui.button("⟳").on_hover_text("Refresh Hardware").clicked() {
+                            self.send_cmd(CollectorCommand::RefreshStaticHardware);
+                        }
+                    });
+                });
+            });
+
+        if let Some(msg) = &snap.last_action_msg {
+            egui::TopBottomPanel::bottom("cc_status")
+                .frame(Frame::side_top_panel(&ctx.style()).inner_margin(Margin::same(6.0)))
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(msg.as_str()).small());
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::central_panel(&ctx.style()).inner_margin(Margin::same(10.0)))
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("cc_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Row 1: CPU & RAM tiles
+                        let cpu_temp = snap
+                            .cpu_temp_c
+                            .map(|t| format!("{t:.0}°C"))
+                            .unwrap_or_else(|| "N/A".to_string());
+                        let cpu_sub = if snap.cpu_freq_mhz > 0 {
+                            format!("{} MHz · {cpu_temp}", snap.cpu_freq_mhz)
+                        } else {
+                            cpu_temp
+                        };
+                        let ram_sub = format!(
+                            "{} / {}",
+                            format_size(Some(snap.ram_used_bytes), "B"),
+                            format_size(Some(snap.ram_total_bytes), "B")
+                        );
+                        ui.columns(2, |cols| {
+                            render_cc_tile(
+                                &mut cols[0],
+                                "CPU",
+                                &format!("{:.1}%", snap.cpu_usage_pct),
+                                &cpu_sub,
+                                snap.cpu_usage_pct / 100.0,
+                                usage_color(snap.cpu_usage_pct),
+                            );
+                            render_cc_tile(
+                                &mut cols[1],
+                                "Memory (RAM)",
+                                &format!("{:.1}%", snap.ram_pct),
+                                &ram_sub,
+                                snap.ram_pct / 100.0,
+                                usage_color(snap.ram_pct),
+                            );
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Row 2: Dedicated tiles for BOTH (or all) GPUs
+                        if snap.gpus.len() >= 2 {
+                            ui.columns(2, |cols| {
+                                for (i, gpu) in snap.gpus.iter().take(2).enumerate() {
+                                    let (val, sub, frac, accent) = format_gpu_card(gpu);
+                                    render_cc_tile(
+                                        &mut cols[i],
+                                        &format!("GPU {} · {}", i + 1, gpu.vendor),
+                                        &val,
+                                        &sub,
+                                        frac,
+                                        accent,
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0);
+                        } else if let Some(gpu) = snap.gpus.first() {
+                            let (val, sub, frac, accent) = format_gpu_card(gpu);
+                            render_cc_tile(
+                                ui,
+                                &format!("GPU · {}", gpu.vendor),
+                                &val,
+                                &sub,
+                                frac,
+                                accent,
+                            );
+                            ui.add_space(8.0);
+                        }
+
+                        // Row 3: Storage / ROM & Battery / Network tiles
+                        let disk_t = snap
+                            .storage_temp_c
+                            .map(|t| format!(" · {t:.0}°C"))
+                            .unwrap_or_default();
+                        let disk_sub = format!(
+                            "Busy {:.0}% · R:{} W:{}{disk_t}",
+                            snap.disk_busy_pct,
+                            format_speed_mbs(snap.disk_read_mbs),
+                            format_speed_mbs(snap.disk_write_mbs)
+                        );
+                        let (bat_val, bat_sub, bat_frac, bat_col) = match snap.battery.charge_pct {
+                            Some(ch) => {
+                                let pwr = snap
+                                    .battery
+                                    .power_w
+                                    .filter(|&w| w > 0.1)
+                                    .map(|w| format!(" · {w:.1}W"))
+                                    .unwrap_or_default();
+                                let col = if ch <= 20.0 {
+                                    Color32::from_rgb(231, 76, 60)
+                                } else {
+                                    Color32::from_rgb(0, 188, 140)
+                                };
+                                (
+                                    format!("{ch:.0}%"),
+                                    format!(
+                                        "{}{pwr} · ↓{}",
+                                        snap.battery.status,
+                                        format_speed_mbs(snap.net_down_mbs)
+                                    ),
+                                    ch as f32 / 100.0,
+                                    col,
+                                )
+                            }
+                            None => (
+                                format_speed_mbs(snap.net_down_mbs + snap.net_up_mbs),
+                                format!(
+                                    "↓{} · ↑{}",
+                                    format_speed_mbs(snap.net_down_mbs),
+                                    format_speed_mbs(snap.net_up_mbs)
+                                ),
+                                ((snap.net_down_mbs + snap.net_up_mbs) / 50.0).clamp(0.0, 1.0),
+                                Color32::from_rgb(52, 152, 219),
+                            ),
+                        };
+
+                        ui.columns(2, |cols| {
+                            render_cc_tile(
+                                &mut cols[0],
+                                "Storage / ROM",
+                                &format!("{:.1}%", snap.root_disk_pct),
+                                &disk_sub,
+                                snap.root_disk_pct / 100.0,
+                                usage_color(snap.root_disk_pct.max(snap.disk_busy_pct)),
+                            );
+                            render_cc_tile(
+                                &mut cols[1],
+                                if snap.battery.charge_pct.is_some() {
+                                    "Battery & Net"
+                                } else {
+                                    "Network"
+                                },
+                                &bat_val,
+                                &bat_sub,
+                                bat_frac,
+                                bat_col,
+                            );
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Row 4: Interactive Fan Speed Slider Tile
+                        self.render_cc_fan_tile(ui, snap);
+
+                        ui.add_space(8.0);
+
+                        // Row 5: Top 5 Active Processes Tile
+                        Frame::group(ui.style())
+                            .inner_margin(Margin::same(10.0))
+                            .rounding(Rounding::same(12.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Top Processes").strong());
+                                    ui.with_layout(
+                                        Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} running",
+                                                    snap.processes.len()
+                                                ))
+                                                .small()
+                                                .weak(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                let mut top: Vec<&ProcessEntry> = snap.processes.iter().collect();
+                                top.sort_by(|a, b| {
+                                    b.cpu_pct
+                                        .partial_cmp(&a.cpu_pct)
+                                        .unwrap_or(Ordering::Equal)
+                                });
+
+                                let mut open_pid: Option<u32> = None;
+                                for p in top.into_iter().take(5) {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .selectable_label(false, truncate_str(&p.name, 22))
+                                            .clicked()
+                                        {
+                                            open_pid = Some(p.pid);
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format_size(
+                                                        Some(p.memory_bytes),
+                                                        "B",
+                                                    ))
+                                                    .small()
+                                                    .monospace()
+                                                    .weak(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("{:.1}%", p.cpu_pct))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(usage_color(p.cpu_pct * 2.0)),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                                if let Some(pid) = open_pid {
+                                    self.selected_pid = Some(pid);
+                                    self.active_tab = MainTab::Processes;
+                                    self.switch_window_mode(ctx, WindowMode::Full);
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn render_cc_fan_tile(&mut self, ui: &mut Ui, snap: &SystemSnapshot) {
+        let primary_fan = snap.fans.first();
+        let primary_profile = snap.thermal_profiles.first();
+        if primary_fan.is_none() && primary_profile.is_none() {
+            return;
+        }
+
+        Frame::group(ui.style())
+            .inner_margin(Margin::same(10.0))
+            .rounding(Rounding::same(12.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Fan Speed Control").strong());
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(fan) = primary_fan {
+                            ui.label(
+                                RichText::new(format!("{} RPM", fan.rpm))
+                                    .monospace()
+                                    .strong()
+                                    .color(Color32::from_rgb(52, 152, 219)),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                if let Some(fan) = primary_fan {
+                    if let Some(pwm_idx) = fan.pwm_index {
+                        if fan.has_manual_pwm {
+                            let key = (fan.hwmon_path.clone(), pwm_idx);
+                            let default_pct = fan.pwm_pct.unwrap_or(50.0);
+                            let slider_pct =
+                                self.fan_slider_pcts.entry(key).or_insert(default_pct);
+                            let mut cmd_to_send = None;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().slider_width = 210.0;
+                                ui.add(
+                                    Slider::new(slider_pct, 0.0..=100.0)
+                                        .suffix("%")
+                                        .fixed_decimals(0),
+                                );
+                                let pct = *slider_pct;
+                                if ui.button("Apply").clicked() {
+                                    cmd_to_send = Some(CollectorCommand::SetFanManualPct {
+                                        hwmon_path: fan.hwmon_path.clone(),
+                                        pwm_index: pwm_idx,
+                                        pwm_max: fan.pwm_max,
+                                        pct,
+                                    });
+                                }
+                                if ui.button("Auto").clicked() {
+                                    cmd_to_send = Some(CollectorCommand::SetFanMode {
+                                        hwmon_path: fan.hwmon_path.clone(),
+                                        pwm_index: pwm_idx,
+                                        mode: 2,
+                                    });
+                                }
+                            });
+                            if let Some(cmd) = cmd_to_send {
+                                self.send_cmd(cmd);
+                            }
+                        } else {
+                            let mut steps: Vec<(String, u8, Option<String>)> = Vec::new();
+                            if let Some(prof) = primary_profile {
+                                for ch in ordered_profile_choices(&prof.choices) {
+                                    steps.push((format_step_label(&ch).to_string(), 2, Some(ch)));
+                                }
+                            } else {
+                                steps.push(("Auto".to_string(), 2, None));
+                            }
+                            steps.push(("Full Speed (100%)".to_string(), 0, None));
+
+                            let max_step = steps.len().saturating_sub(1);
+                            let hw_step = if fan.pwm_enable == Some(0) {
+                                max_step
+                            } else if let Some(prof) = primary_profile {
+                                steps
+                                    .iter()
+                                    .position(|(_, _, p)| {
+                                        p.as_deref() == Some(prof.current.as_str())
+                                    })
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+
+                            let key = format!("{}:pwm{}", fan.hwmon_path, pwm_idx);
+                            let entry = self
+                                .fan_step_sliders
+                                .entry(key)
+                                .or_insert((hw_step, hw_step));
+                            if entry.1 != hw_step {
+                                *entry = (hw_step, hw_step);
+                            }
+                            let selected_step = &mut entry.0;
+                            *selected_step = (*selected_step).min(max_step);
+                            let mut cmd_to_send = None;
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().slider_width = 185.0;
+                                ui.add(
+                                    Slider::new(selected_step, 0..=max_step)
+                                        .show_value(false)
+                                        .step_by(1.0),
+                                );
+                                let (lbl, mode, prof_opt) = &steps[*selected_step];
+                                let col = if *mode == 0 {
+                                    Color32::from_rgb(231, 76, 60)
+                                } else if let Some(p) = prof_opt {
+                                    step_color(p)
+                                } else {
+                                    Color32::from_rgb(0, 188, 140)
+                                };
+                                ui.label(RichText::new(lbl.as_str()).small().strong().color(col));
+
+                                let dirty = *selected_step != hw_step;
+                                let btn = if dirty {
+                                    egui::Button::new(
+                                        RichText::new("Apply").color(Color32::WHITE).strong(),
+                                    )
+                                    .fill(Color32::from_rgb(52, 152, 219))
+                                } else {
+                                    egui::Button::new("Apply")
+                                };
+                                if ui.add_enabled(dirty, btn).clicked() {
+                                    cmd_to_send = Some(CollectorCommand::SetFanProfileAndMode {
+                                        hwmon_path: fan.hwmon_path.clone(),
+                                        pwm_index: pwm_idx,
+                                        mode: *mode,
+                                        profile_path: prof_opt.as_ref().and_then(|_| {
+                                            primary_profile.map(|p| p.path.clone())
+                                        }),
+                                        profile: prof_opt.clone(),
+                                    });
+                                }
+                            });
+                            if let Some(cmd) = cmd_to_send {
+                                self.send_cmd(cmd);
+                            }
+                        }
+                    }
+                }
+            });
+    }
 }
 
 impl Drop for TaskManagerApp {
@@ -1393,6 +1834,11 @@ impl Drop for TaskManagerApp {
 impl eframe::App for TaskManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.current_snapshot();
+
+        if self.window_mode == WindowMode::ControlCenter {
+            self.render_control_center(ctx, &snap);
+            return;
+        }
 
         self.render_header(ctx);
 
@@ -1512,6 +1958,37 @@ fn format_gpu_card(gpu: &GpuMetrics) -> (String, String, f32, Color32) {
         .unwrap_or(Color32::from_rgb(155, 89, 182));
 
     (val_str, sub_str, frac, accent)
+}
+
+fn render_cc_tile(
+    ui: &mut Ui,
+    title: &str,
+    value: &str,
+    subtitle: &str,
+    fraction: f32,
+    accent: Color32,
+) {
+    Frame::group(ui.style())
+        .inner_margin(Margin::same(10.0))
+        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.7)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).small().strong().color(accent));
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(value).size(16.0).strong().monospace());
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new(subtitle).small().weak());
+            ui.add_space(4.0);
+            ui.add(
+                ProgressBar::new(fraction.clamp(0.0, 1.0))
+                    .desired_width(ui.available_width())
+                    .desired_height(6.0)
+                    .fill(accent),
+            );
+        });
 }
 
 fn render_card(
