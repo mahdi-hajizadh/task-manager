@@ -8,6 +8,21 @@ A lightweight, open-source, Linux-native desktop **Task Manager, Hardware Monito
 
 ---
 
+## Screenshots
+
+### Full Task Manager — Performance & Multi-GPU Charts
+![System Monitor Performance View](docs/screenshots/performance.png)
+
+### Temperatures & Fan Speed Control
+![Temperatures and Fan Control View](docs/screenshots/sensors.png)
+
+### Compact Control Center (`--panel`)
+<p align="center">
+  <img src="docs/screenshots/control-center.png" alt="Compact Control Center View" width="380" />
+</p>
+
+---
+
 ## Features
 
 - **Live Summary Cards (Top Bar):**
