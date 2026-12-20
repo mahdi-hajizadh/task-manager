@@ -3,6 +3,6 @@
   "name": "System Task Manager — Control Center",
   "description": "macOS-style top-bar Control Center popover showing live CPU, Dual-GPU, RAM, Storage/ROM, Battery, and Fan Speed Slider, integrated with Rust Task Manager.",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
-  "version": 4,
+  "version": 5,
   "url": "https://github.com/mahdi-hajizadh/task-manager"
 }

@@ -1,132 +1,352 @@
+/* System Task Manager — macOS-inspired Dark Glass Top-Bar Popover */
+
 .tm-popover-box {
-    width: 396px;
+    width: 398px;
     padding: 12px 14px 12px 14px;
-    spacing: 10px;
+    spacing: 8px;
+    background-color: rgba(24, 23, 21, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 18px;
 }
 
-.tm-header {
-    spacing: 6px;
-    margin-bottom: 2px;
+/* Header: Health Score + Spec Pill Bar */
+.tm-health-row {
+    spacing: 8px;
+    padding: 0px 2px;
 }
 
-.tm-header-title {
-    font-size: 13.5px;
+.tm-health-icon {
+    width: 24px;
+    height: 24px;
+}
+
+.tm-health-score {
+    font-size: 24px;
+    font-weight: 800;
+    color: #ffffff;
+}
+
+.tm-health-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: rgba(244, 244, 245, 0.88);
+    padding-top: 6px;
+}
+
+.tm-status-toast {
+    font-size: 10px;
     font-weight: bold;
-    color: rgba(248, 250, 252, 0.96);
-}
-
-.tm-header-sub {
-    font-size: 10.5px;
-    font-weight: bold;
-    color: #38bdf8;
-    background-color: rgba(56, 189, 248, 0.14);
+    color: #fbbf24;
+    background-color: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.28);
     border-radius: 99px;
     padding: 2px 9px;
-    max-width: 175px;
+    max-width: 155px;
 }
 
-.tm-row {
+.tm-spec-bar {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
+    padding: 4px 10px;
     spacing: 10px;
 }
 
-.tm-tile {
-    background-color: rgba(255, 255, 255, 0.065);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 16px;
-    padding: 10px 12px;
+.tm-spec-item {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: rgba(228, 228, 231, 0.72);
+}
+
+/* Grid Rows & Cards */
+.tm-row {
+    spacing: 8px;
+}
+
+.tm-card {
+    background-color: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 9px 11px;
+    spacing: 4px;
+    min-width: 0px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.tm-card-clickable:hover {
+    background-color: rgba(255, 255, 255, 0.085);
+    border-color: rgba(255, 255, 255, 0.14);
+}
+
+.tm-card-header {
+    spacing: 6px;
+}
+
+.tm-card-icon {
+    icon-size: 13px;
+}
+
+.tm-card-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(228, 228, 231, 0.72);
+}
+
+.tm-pill {
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(244, 244, 245, 0.80);
+    background-color: rgba(255, 255, 255, 0.085);
+    border-radius: 6px;
+    padding: 2px 7px;
+}
+
+.tm-pill-health {
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(244, 244, 245, 0.86);
+    background-color: rgba(255, 255, 255, 0.09);
+    border-radius: 6px;
+    padding: 2px 8px;
+}
+
+/* Big Metric Display */
+.tm-metric-row {
+    spacing: 4px;
+    padding-top: 1px;
+}
+
+.tm-metric-num {
+    font-size: 20px;
+    font-weight: 800;
+    color: #ffffff;
+}
+
+.tm-metric-unit {
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(212, 212, 216, 0.65);
+    padding-top: 6px;
+}
+
+.tm-metric-power {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: rgba(212, 212, 216, 0.78);
+    padding-top: 6px;
+    padding-left: 4px;
+}
+
+.tm-card-foot {
+    font-size: 10.5px;
+    color: rgba(212, 212, 216, 0.62);
+}
+
+.tm-card-foot-right {
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(228, 228, 231, 0.78);
+}
+
+/* Cairo Chart & Visual Areas */
+.tm-canvas-chart {
+    height: 28px;
+    min-width: 0px;
+}
+
+.tm-canvas-bar {
+    height: 24px;
+    min-width: 0px;
+}
+
+.tm-canvas-ring {
+    width: 38px;
+    height: 38px;
+}
+
+/* Fan Segmented Pills */
+.tm-fan-sub {
+    font-size: 10px;
+    color: rgba(212, 212, 216, 0.62);
+    padding-bottom: 2px;
+}
+
+.tm-fan-pills {
+    spacing: 4px;
+    padding-top: 2px;
+}
+
+.tm-fan-pill {
+    background-color: rgba(255, 255, 255, 0.075);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px;
+    padding: 3px 4px;
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(228, 228, 231, 0.78);
+}
+
+.tm-fan-pill:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+}
+
+.tm-fan-pill-active {
+    background-color: rgba(217, 155, 72, 0.28);
+    border: 1px solid rgba(245, 184, 96, 0.45);
+    border-radius: 7px;
+    padding: 3px 4px;
+    font-size: 10px;
+    font-weight: 700;
+    color: #fde68a;
+}
+
+/* Battery Section */
+.tm-bat-cycles {
+    font-size: 10.5px;
+    color: rgba(212, 212, 216, 0.56);
+    padding-left: 4px;
+}
+
+.tm-bat-rings {
+    spacing: 8px;
+}
+
+/* Top Processes Table */
+.tm-proc-card {
+    background-color: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 9px 11px 7px 11px;
     spacing: 3px;
     min-width: 0px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
-.tm-tile-title {
+.tm-proc-header {
+    spacing: 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.tm-proc-col-hdr {
     font-size: 10.5px;
-    font-weight: bold;
-    letter-spacing: 0.4px;
-    color: rgba(241, 245, 249, 0.72);
+    font-weight: 600;
+    color: rgba(212, 212, 216, 0.62);
 }
 
-.tm-tile-val {
-    font-size: 16px;
-    font-weight: bold;
+.tm-proc-col-btn {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: rgba(212, 212, 216, 0.66);
+    padding: 0px 2px;
+}
+
+.tm-proc-col-btn:hover {
     color: #ffffff;
 }
 
-.tm-tile-sub {
-    font-size: 10px;
-    color: rgba(203, 213, 225, 0.68);
+.tm-proc-col-btn-active {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #ffffff;
+    padding: 0px 2px;
 }
 
-.tm-bar-bg {
-    height: 6px;
-    min-width: 0px;
-    border-radius: 99px;
-    background-color: rgba(255, 255, 255, 0.12);
-    margin-top: 5px;
+.tm-proc-row {
+    border-radius: 7px;
+    padding: 3px 4px;
 }
 
-.tm-bar-fill {
-    height: 6px;
-    min-width: 0px;
-    border-radius: 99px;
+.tm-proc-row:hover {
+    background-color: rgba(255, 255, 255, 0.075);
 }
 
-.tm-fan-slider-row {
-    spacing: 8px;
-    margin-top: 5px;
+.tm-proc-row-inner {
+    spacing: 6px;
 }
 
-.tm-fan-level {
+.tm-proc-name {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(244, 244, 245, 0.92);
+}
+
+.tm-proc-mem {
     font-size: 11px;
-    font-weight: bold;
-    color: #38bdf8;
+    font-weight: 500;
+    color: rgba(228, 228, 231, 0.72);
+    width: 64px;
+    text-align: right;
 }
 
-.tm-fan-ticks {
+.tm-proc-cpu {
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(228, 228, 231, 0.80);
+    width: 44px;
+    text-align: right;
+}
+
+/* Bottom Footer Card */
+.tm-footer-card {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 8px 10px;
+    spacing: 7px;
+}
+
+.tm-footer-actions {
+    spacing: 8px;
+}
+
+.tm-footer-btn {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 9px;
+    padding: 5px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(244, 244, 245, 0.90);
+}
+
+.tm-footer-btn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+}
+
+.tm-footer-btn-primary {
+    background-color: rgba(56, 189, 248, 0.20);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    border-radius: 9px;
+    padding: 5px 8px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #bae6fd;
+}
+
+.tm-footer-btn-primary:hover {
+    background-color: rgba(56, 189, 248, 0.32);
+    color: #ffffff;
+}
+
+.tm-footer-stats {
+    spacing: 8px;
+    padding-top: 5px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.tm-stat-val {
+    font-size: 13px;
+    font-weight: 700;
+    color: #ffffff;
+    text-align: center;
+}
+
+.tm-stat-lbl {
     font-size: 9.5px;
-    color: rgba(203, 213, 225, 0.5);
-    margin-top: 3px;
-}
-
-.tm-btn {
-    background-color: rgba(255, 255, 255, 0.09);
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    border-radius: 12px;
-    padding: 7px 11px;
-    font-size: 11.5px;
-    font-weight: bold;
-    color: rgba(248, 250, 252, 0.94);
-}
-
-.tm-btn:hover {
-    background-color: rgba(255, 255, 255, 0.16);
-}
-
-.tm-btn-primary {
-    background-color: rgba(14, 165, 233, 0.88);
-    border: 1px solid rgba(56, 189, 248, 0.65);
-    border-radius: 12px;
-    padding: 7px 11px;
-    font-size: 11.5px;
-    font-weight: bold;
-    color: #ffffff;
-}
-
-.tm-btn-primary:hover {
-    background-color: rgba(56, 189, 248, 1.0);
-}
-
-.tm-btn-apply {
-    background-color: rgba(16, 185, 129, 0.88);
-    border-radius: 99px;
-    padding: 4px 10px;
-    font-size: 10.5px;
-    font-weight: bold;
-    color: #ffffff;
-}
-
-.tm-btn-apply:hover {
-    background-color: rgba(52, 211, 153, 1.0);
+    color: rgba(212, 212, 216, 0.56);
+    text-align: center;
 }
 
 .tm-panel-icon {
